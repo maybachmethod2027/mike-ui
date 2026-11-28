@@ -1076,3 +1076,170 @@ pub fn blend_pixmap_scaled(target: &mut Pixmap, source: &Pixmap, cx: f32, cy: f3
     let transform = tiny_skia::Transform::from_translate(cx, cy).pre_scale(scale, scale).pre_translate(-cx, -cy);
     target.draw_pixmap(0, 0, source.as_ref(), &paint, transform, None);
 }
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn random_source(seed: u64) -> impl FnMut() -> u64 {
+        let mut seed = seed;
+        move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        }
+    }
+
+    fn random_pixels(random: &mut impl FnMut() -> u64, count: usize) -> Vec<u8> {
+        let mut pixels = vec![0u8; count * 4];
+        let mut kind = 0;
+        for (i, pixel) in pixels.chunks_exact_mut(4).enumerate() {
+            if i % 9 == 0 {
+                kind = random() % 4;
+            }
+            let alpha = match kind {
+                0 => 0,
+                1 => 255,
+                _ => (random() % 256) as u8,
+            };
+            for channel in &mut pixel[..3] {
+                *channel = (random() % (alpha as u64 + 1)) as u8;
+            }
+            pixel[3] = alpha;
+        }
+        pixels
+    }
+
+    #[test]
+    fn wide_blend_matches_pixel_blend() {
+        let mut random = random_source(0x2545_F491_4F6C_DD1D);
+        let count = 301;
+        let source = random_pixels(&mut random, count);
+        let under = random_pixels(&mut random, count);
+        for o in (0..=256).step_by(7).chain([255, 256]) {
+            let mut expected = under.clone();
+            for (out, pixel) in expected.chunks_exact_mut(4).zip(source.chunks_exact(4)) {
+                blend_pixel(out, pixel, o);
+            }
+            let mut got = under.clone();
+            blend_span(&mut got, &source, o);
+            assert_eq!(got, expected, "opacity {o}");
+            #[cfg(target_arch = "x86_64")]
+            {
+                let mut narrow = under.clone();
+                let done = unsafe { blend_span_sse2(&mut narrow, &source, o) };
+                assert_eq!(narrow[..done], expected[..done], "SSE2, opacity {o}");
+                if std::arch::is_x86_feature_detected!("avx2") {
+                    let mut wide = under.clone();
+                    let done = unsafe { blend_span_avx2(&mut wide, &source, o) };
+                    assert_eq!(wide[..done], expected[..done], "AVX2, opacity {o}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn wide_fade_and_darken_match() {
+        let mut random = random_source(0x9E37_79B9_7F4A_7C15);
+        let (w, h) = (37u32, 11u32);
+        let pixels = random_pixels(&mut random, (w * h) as usize);
+        for amount in [0.0f32, 0.13, 0.5, 0.77, 1.0] {
+            let keep = (amount * 256.0).round() as u32;
+            let mut faded = Pixmap::from_vec(pixels.clone(), tiny_skia::IntSize::from_wh(w, h).unwrap()).unwrap();
+            fade(&mut faded, amount);
+            let expected: Vec<u8> = pixels.iter().map(|&b| ((b as u32 * keep) >> 8) as u8).collect();
+            assert_eq!(faded.data(), &expected[..], "fade {amount}");
+
+            let keep = ((1.0 - amount) * 256.0).round() as u32;
+            let add = 255 - ((255 * keep) >> 8);
+            let mut darkened = Pixmap::from_vec(pixels.clone(), tiny_skia::IntSize::from_wh(w, h).unwrap()).unwrap();
+            darken(&mut darkened, amount);
+            let mut expected = pixels.clone();
+            for pixel in expected.chunks_exact_mut(4) {
+                for c in 0..3 {
+                    pixel[c] = ((pixel[c] as u32 * keep) >> 8) as u8;
+                }
+                pixel[3] = (add + ((pixel[3] as u32 * keep) >> 8)).min(255) as u8;
+            }
+            assert_eq!(darkened.data(), &expected[..], "darken {amount}");
+        }
+    }
+
+    #[test]
+    fn whole_rect_matches_tiny_skia() {
+        let mut random = random_source(0x5151_7777_0000_1234);
+        let (w, h) = (40u32, 30u32);
+        let pixels = random_pixels(&mut random, (w * h) as usize);
+        let colors = [rgba(255, 255, 255, 0.26), rgba(255, 255, 255, 0.95), rgba(10, 200, 90, 1.0), rgba(0, 0, 0, 0.78), rgba(250, 60, 120, 0.5), rgba(1, 2, 3, 0.0)];
+        let rects = [(3.0f32, 4.0f32, 2.0f32, 17.0f32), (-5.0, -2.0, 12.0, 9.0), (30.0, 20.0, 20.0, 20.0), (0.0, 0.0, 40.0, 30.0), (7.0, 7.0, 1.0, 1.0)];
+        for color in colors {
+            for (x, y, rw, rh) in rects {
+                let size = tiny_skia::IntSize::from_wh(w, h).unwrap();
+                let mut ours = Pixmap::from_vec(pixels.clone(), size).unwrap();
+                let mut theirs = Pixmap::from_vec(pixels.clone(), size).unwrap();
+                let taken = fill_whole_rect(&mut ours, x, y, rw, rh, color);
+                assert!(taken || rw * rh > 4096.0);
+                theirs.fill_rect(Rect::from_xywh(x, y, rw, rh).unwrap(), &solid(color), Transform::identity(), None);
+                assert_eq!(ours.data(), theirs.data(), "{color:?} at {x},{y} {rw}x{rh}");
+            }
+        }
+        let mut ours = Pixmap::from_vec(pixels.clone(), tiny_skia::IntSize::from_wh(w, h).unwrap()).unwrap();
+        assert!(!fill_whole_rect(&mut ours, 2.5, 3.0, 4.0, 5.0, rgba(255, 255, 255, 0.5)));
+        assert_eq!(ours.data(), &pixels[..]);
+    }
+
+    #[test]
+    fn wide_shade_matches_pixel_shade() {
+        let mut random = random_source(0x0F0F_1234_ABCD_9876);
+        let (w, h) = (53u32, 5u32);
+        let pixels = random_pixels(&mut random, (w * h) as usize);
+        for (color, from, to) in [(Color::BLACK, 0.0f32, 0.42), (rgba(200, 120, 40, 1.0), 0.7, 0.7), (rgba(16, 16, 16, 1.0), 0.3, 0.0)] {
+            let mut shaded = Pixmap::from_vec(pixels.clone(), tiny_skia::IntSize::from_wh(w, h).unwrap()).unwrap();
+            shade_rect(&mut shaded, 3, 1, 50, 5, color, from, to);
+            let tint = color.to_color_u8();
+            let tint = [tint.red() as u32, tint.green() as u32, tint.blue() as u32];
+            let mut expected = pixels.clone();
+            for row in 1..5usize {
+                for column in 3..50usize {
+                    let t = (column as i32 - 3) as f32 / 47.0;
+                    let amount = ((from + (to - from) * t).clamp(0.0, 1.0) * 256.0).round() as u32;
+                    let pixel = &mut expected[(row * w as usize + column) * 4..][..4];
+                    let alpha = pixel[3] as u32;
+                    if alpha == 0 || amount == 0 {
+                        continue;
+                    }
+                    for c in 0..3 {
+                        pixel[c] = ((pixel[c] as u32 * (256 - amount) + ((tint[c] * alpha * 257) >> 16) * amount) >> 8) as u8;
+                    }
+                }
+            }
+            assert_eq!(shaded.data(), &expected[..]);
+        }
+    }
+
+    #[test]
+    fn kept_picture_matches_drawn_picture() {
+        let mut random = random_source(0x1234_5678_9ABC_DEF1);
+        let mut image = Pixmap::new(96, 96).unwrap();
+        for pixel in image.data_mut().chunks_exact_mut(4) {
+            pixel.copy_from_slice(&[(random() % 256) as u8, (random() % 256) as u8, (random() % 256) as u8, 255]);
+        }
+        let mut ground = Pixmap::new(120, 100).unwrap();
+        ground.fill(Color::from_rgba8(30, 60, 90, 255));
+        let mut drawn = ground.clone();
+        draw_image(&mut drawn, &image, 13.0, 9.0, 61.0, 61.0, 8.0);
+        let mut kept = ground.clone();
+        next_frame();
+        draw_image_kept(&mut kept, &image, "test", 13.0, 9.0, 61.0, 61.0, 8.0, 1.0);
+        let mut again = ground.clone();
+        draw_image_kept(&mut again, &image, "test", 13.0, 9.0, 61.0, 61.0, 8.0, 1.0);
+        let largest = drawn.data().iter().zip(kept.data()).map(|(a, b)| (*a as i32 - *b as i32).abs()).max().unwrap();
+        assert!(largest <= 1, "largest channel difference {largest}");
+        assert_eq!(kept.data(), again.data());
+        next_frame();
+        next_frame();
+        KEPT.with(|kept| assert!(kept.borrow().pictures.is_empty()));
+    }
+}
