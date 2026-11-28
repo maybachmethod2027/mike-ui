@@ -33,7 +33,7 @@ cargo run --example gallery
 | `color` | Colour tokens that follow the scheme (Dark, Light, Black, six tints): `ink`, `surface`, `paper`, `shade`, `pure_white`, `accent`, `red`, `gold`, `green`, `amber`. |
 | `canvas` | Shapes, images, shadows, blends, gradients, the kept-picture cache. |
 | `clip` | A clip stack with soft edges for scrolled areas. |
-| `icons` | 70 line icons drawn from paths (`Icon`, `draw_icon`). |
+| `icons` | Line icons drawn from paths (`Icon`, `draw_icon`). |
 | `text` | `TextRenderer`: system fonts, colour emoji, measuring, fitting, alignment. |
 | `text_edit` | The caret, selection and editing of a single-line text field. |
 | `clipboard` | Text to and from the clipboard. |

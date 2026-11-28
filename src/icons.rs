@@ -75,6 +75,9 @@ pub enum Icon {
     Archive,
     Code,
     Program,
+    Repository,
+    Fork,
+    Computer,
 }
 
 fn icon_paths(icon: Icon) -> (Option<Path>, Option<Path>) {
@@ -528,6 +531,34 @@ fn icon_paths(icon: Icon) -> (Option<Path>, Option<Path>) {
         Icon::Program => {
             polyline(&mut stroke, &[(3.5, 5.0), (20.5, 5.0), (20.5, 19.0), (3.5, 19.0), (3.5, 5.0)]);
             polyline(&mut stroke, &[(3.5, 9.5), (20.5, 9.5)]);
+        }
+        Icon::Repository => {
+            stroke.move_to(6.0, 18.0);
+            stroke.line_to(6.0, 6.5);
+            stroke.cubic_to(6.0, 5.1, 6.9, 4.5, 8.2, 4.5);
+            for (x, y) in [(18.5, 4.5), (18.5, 16.0), (8.2, 16.0)] {
+                stroke.line_to(x, y);
+            }
+            stroke.cubic_to(6.9, 16.0, 6.0, 16.8, 6.0, 18.0);
+            stroke.cubic_to(6.0, 19.2, 6.9, 20.0, 8.0, 20.0);
+            polyline(&mut stroke, &[(9.5, 16.0), (9.5, 21.0), (11.0, 19.8), (12.5, 21.0), (12.5, 16.0)]);
+        }
+        Icon::Computer => {
+            polyline(&mut stroke, &[(4.0, 5.0), (20.0, 5.0), (20.0, 15.5), (4.0, 15.5), (4.0, 5.0)]);
+            polyline(&mut stroke, &[(12.0, 15.5), (12.0, 19.5)]);
+            polyline(&mut stroke, &[(8.0, 19.5), (16.0, 19.5)]);
+        }
+        Icon::Fork => {
+            stroke.push_circle(7.0, 5.5, 2.4);
+            stroke.push_circle(17.0, 5.5, 2.4);
+            stroke.push_circle(12.0, 18.5, 2.4);
+            stroke.move_to(7.0, 7.9);
+            stroke.line_to(7.0, 9.0);
+            stroke.cubic_to(7.0, 11.4, 12.0, 10.8, 12.0, 13.4);
+            stroke.line_to(12.0, 16.1);
+            stroke.move_to(17.0, 7.9);
+            stroke.line_to(17.0, 9.0);
+            stroke.cubic_to(17.0, 11.4, 12.0, 10.8, 12.0, 13.4);
         }
     }
     (fill.finish(), stroke.finish())
