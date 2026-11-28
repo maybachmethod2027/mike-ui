@@ -4,7 +4,37 @@ use crate::color::*;
 use ab_glyph::{Font, FontRef, GlyphId, PxScale, ScaleFont};
 use std::borrow::Cow;
 use std::collections::HashMap;
+use std::hash::{BuildHasherDefault, Hasher};
+use std::path::PathBuf;
+use std::sync::OnceLock;
 use tiny_skia::{Color, FillRule, GradientStop, LinearGradient, Paint, Path, PathBuilder, Pixmap, Point, Rect, SpreadMode, Transform};
+
+#[derive(Default)]
+struct FastHasher(u64);
+
+impl Hasher for FastHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        for &byte in bytes {
+            self.0 = (self.0 ^ byte as u64).wrapping_mul(0x0000_0100_0000_01B3);
+        }
+    }
+
+    fn write_u64(&mut self, value: u64) {
+        self.0 = (self.0.rotate_left(5) ^ value).wrapping_mul(0x517C_C1B7_2722_0A95);
+    }
+
+    fn write_u16(&mut self, value: u16) {
+        self.write_u64(value as u64);
+    }
+
+    fn write_u8(&mut self, value: u8) {
+        self.write_u64(value as u64);
+    }
+}
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum Weight {
@@ -13,7 +43,7 @@ pub enum Weight {
     Mono,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 pub enum Align {
     Left,
     Center,
@@ -335,16 +365,42 @@ fn render_colour_glyph(face: &ttf_parser::Face<'static>, id: GlyphId, pixels_per
     Some(ColourGlyph { left, top, image })
 }
 
+struct LoadedFont {
+    font: FontRef<'static>,
+    em_to_line: f32,
+    x_height: f32,
+    cap_height: Option<f32>,
+}
+
+impl LoadedFont {
+    fn from_font(font: FontRef<'static>) -> LoadedFont {
+        let em_to_line = font.height_unscaled() / font.units_per_em().unwrap_or(1000.0);
+        let x_id = font.glyph_id('x');
+        let x_height = font.outline(x_id).map_or(0.0, |o| (o.bounds.max.y - o.bounds.min.y).abs() / font.height_unscaled());
+        let h_id = font.glyph_id('H');
+        let cap_height = font.outline(h_id).map(|o| (o.bounds.max.y - o.bounds.min.y).abs() / font.height_unscaled());
+        LoadedFont { font, em_to_line, x_height, cap_height }
+    }
+}
+
+enum FontSlot {
+    Primary(Option<LoadedFont>),
+    Lazy { folder: PathBuf, names: &'static [&'static str], loaded: OnceLock<Option<LoadedFont>> },
+    Emoji { loaded: OnceLock<Option<LoadedFont>> },
+}
+
 pub struct TextRenderer {
-    fonts: Vec<FontRef<'static>>,
-    em_to_line: Vec<f32>,
-    x_height: Vec<f32>,
+    folder: PathBuf,
+    slots: Vec<FontSlot>,
     regular_chain: Vec<usize>,
     bold_chain: Vec<usize>,
     mono_chain: Vec<usize>,
-    cache: HashMap<(u8, u16, u16, u8), Option<GlyphImage>>,
-    emoji: Option<EmojiFont>,
-    colour_cache: HashMap<(u16, u16), Option<ColourGlyph>>,
+    ascii: [[Option<(usize, GlyphId)>; 95]; 3],
+    cache: HashMap<(u8, u16, u16, u8), Option<GlyphImage>, BuildHasherDefault<FastHasher>>,
+    emoji_index: usize,
+    emoji_bytes: OnceLock<Option<&'static [u8]>>,
+    emoji: OnceLock<Option<EmojiFont>>,
+    colour_cache: HashMap<(u16, u16), Option<ColourGlyph>, BuildHasherDefault<FastHasher>>,
 }
 
 fn map_bytes(path: &std::path::Path) -> Option<&'static [u8]> {
@@ -355,6 +411,10 @@ fn map_bytes(path: &std::path::Path) -> Option<&'static [u8]> {
 
 fn map_font(path: &std::path::Path, index: u32) -> Option<FontRef<'static>> {
     FontRef::try_from_slice_and_index(map_bytes(path)?, index).ok()
+}
+
+fn load_named(folder: &std::path::Path, names: &[&str]) -> Option<LoadedFont> {
+    names.iter().find_map(|name| map_font(&folder.join(name), 0)).map(LoadedFont::from_font)
 }
 
 enum Glyphs<'r, 't> {
@@ -378,62 +438,128 @@ impl Iterator for Glyphs<'_, '_> {
     }
 }
 
+const FALLBACK_NAMES: [&[&str]; 5] = [
+    &["seguisym.ttf"],
+    &["msyh.ttc", "msyh.ttf"],
+    &["YuGothM.ttc", "meiryo.ttc", "msgothic.ttc"],
+    &["malgun.ttf"],
+    &["Nirmala.ttf", "Nirmala.ttc"],
+];
+
 impl TextRenderer {
     pub fn new() -> TextRenderer {
         let folder = std::env::var_os("WINDIR")
-            .map(std::path::PathBuf::from)
+            .map(PathBuf::from)
             .unwrap_or_else(|| "C:\\Windows".into())
             .join("Fonts");
-        let mut fonts = Vec::new();
-        let mut load = |names: &[&str]| -> Option<usize> {
-            names.iter().find_map(|name| map_font(&folder.join(name), 0)).map(|font| {
-                fonts.push(font);
-                fonts.len() - 1
-            })
-        };
-        let regular = load(&["SegUIVar.ttf", "segoeui.ttf", "arial.ttf"]);
-        let bold = load(&["segoeuib.ttf", "seguisb.ttf", "arialbd.ttf"]);
-        let mono = load(&["CascadiaMono.ttf", "consola.ttf", "cour.ttf"]);
-        let fallbacks: Vec<usize> = [
-            &["seguisym.ttf"][..],
-            &["msyh.ttc", "msyh.ttf"][..],
-            &["YuGothM.ttc", "meiryo.ttc", "msgothic.ttc"][..],
-            &["malgun.ttf"][..],
-            &["Nirmala.ttf", "Nirmala.ttc"][..],
-        ]
-        .iter()
-        .filter_map(|names| load(names))
-        .collect();
-        let emoji_bytes = map_bytes(&folder.join("seguiemj.ttf"));
-        let emoji_index = emoji_bytes.and_then(|bytes| FontRef::try_from_slice(bytes).ok()).map(|font| {
-            fonts.push(font);
-            fonts.len() - 1
-        });
-        let mut fallbacks = fallbacks;
-        fallbacks.extend(emoji_index);
-        let emoji = emoji_index.zip(emoji_bytes).and_then(|(index, bytes)| EmojiFont::new(index, bytes));
+        let regular = load_named(&folder, &["SegUIVar.ttf", "segoeui.ttf", "arial.ttf"]);
+        let bold = load_named(&folder, &["segoeuib.ttf", "seguisb.ttf", "arialbd.ttf"]);
+        let mono = load_named(&folder, &["CascadiaMono.ttf", "consola.ttf", "cour.ttf"]);
+        let has_regular = regular.is_some();
+        let has_bold = bold.is_some();
+        let has_mono = mono.is_some();
+        let mut slots = vec![FontSlot::Primary(regular), FontSlot::Primary(bold), FontSlot::Primary(mono)];
+        let mut fallbacks = Vec::with_capacity(FALLBACK_NAMES.len() + 1);
+        for names in FALLBACK_NAMES {
+            let index = slots.len();
+            slots.push(FontSlot::Lazy { folder: folder.clone(), names, loaded: OnceLock::new() });
+            fallbacks.push(index);
+        }
+        let emoji_index = slots.len();
+        slots.push(FontSlot::Emoji { loaded: OnceLock::new() });
+        fallbacks.push(emoji_index);
+
         let chain = |primary: Option<usize>| primary.into_iter().chain(fallbacks.iter().copied()).collect::<Vec<_>>();
-        let regular_chain = chain(regular);
-        let bold_chain = chain(bold.or(regular));
-        let mono_chain = chain(mono.or(regular));
-        let em_to_line = fonts.iter().map(|f| f.height_unscaled() / f.units_per_em().unwrap_or(1000.0)).collect();
-        let x_height = fonts
-            .iter()
-            .map(|f| {
-                let id = f.glyph_id('x');
-                f.outline(id).map_or(0.0, |o| (o.bounds.max.y - o.bounds.min.y).abs() / f.height_unscaled())
-            })
-            .collect();
-        TextRenderer { fonts, em_to_line, x_height, regular_chain, bold_chain, mono_chain, cache: HashMap::new(), emoji, colour_cache: HashMap::new() }
+        let regular_primary = has_regular.then_some(0);
+        let bold_primary = has_bold.then_some(1).or(regular_primary);
+        let mono_primary = has_mono.then_some(2).or(regular_primary);
+        let regular_chain = chain(regular_primary);
+        let bold_chain = chain(bold_primary);
+        let mono_chain = chain(mono_primary);
+
+        let mut ascii = [[None; 95]; 3];
+        for (weight_index, primary) in [regular_primary, bold_primary, mono_primary].into_iter().enumerate() {
+            if let Some(index) = primary {
+                if let FontSlot::Primary(Some(loaded)) = &slots[index] {
+                    for code in 32u8..127 {
+                        let id = loaded.font.glyph_id(code as char);
+                        if id.0 != 0 {
+                            ascii[weight_index][(code - 32) as usize] = Some((index, id));
+                        }
+                    }
+                }
+            }
+        }
+
+        TextRenderer {
+            folder,
+            slots,
+            regular_chain,
+            bold_chain,
+            mono_chain,
+            ascii,
+            cache: HashMap::default(),
+            emoji_index,
+            emoji_bytes: OnceLock::new(),
+            emoji: OnceLock::new(),
+            colour_cache: HashMap::default(),
+        }
     }
 
-    fn scale(&self, font: usize, size: f32) -> PxScale {
-        PxScale::from(size * self.em_to_line[font])
+    pub fn trim_cache(&mut self) {
+        self.colour_cache.clear();
+        self.colour_cache.shrink_to_fit();
+        if self.cache.len() > 1024 {
+            self.cache.clear();
+            self.cache.shrink_to_fit();
+        }
     }
 
-    fn draw_scale(&self, font: usize, size: f32) -> PxScale {
-        let scale = self.scale(font, size);
-        let x_height = self.x_height[font] * scale.y;
+    fn emoji_raw_bytes_from(folder: &std::path::Path, cell: &OnceLock<Option<&'static [u8]>>) -> Option<&'static [u8]> {
+        *cell.get_or_init(|| map_bytes(&folder.join("seguiemj.ttf")))
+    }
+
+    fn emoji_font(&self) -> Option<&EmojiFont> {
+        Self::emoji_font_from(&self.folder, self.emoji_index, &self.emoji_bytes, &self.emoji)
+    }
+
+    fn emoji_font_from<'a>(
+        folder: &std::path::Path,
+        emoji_index: usize,
+        emoji_bytes: &OnceLock<Option<&'static [u8]>>,
+        emoji: &'a OnceLock<Option<EmojiFont>>,
+    ) -> Option<&'a EmojiFont> {
+        emoji
+            .get_or_init(|| Self::emoji_raw_bytes_from(folder, emoji_bytes).and_then(|bytes| EmojiFont::new(emoji_index, bytes)))
+            .as_ref()
+    }
+
+    fn slot(&self, index: usize) -> Option<&LoadedFont> {
+        Self::slot_from(&self.slots, &self.folder, &self.emoji_bytes, index)
+    }
+
+    fn slot_from<'a>(
+        slots: &'a [FontSlot],
+        folder: &std::path::Path,
+        emoji_bytes: &OnceLock<Option<&'static [u8]>>,
+        index: usize,
+    ) -> Option<&'a LoadedFont> {
+        match slots.get(index)? {
+            FontSlot::Primary(loaded) => loaded.as_ref(),
+            FontSlot::Lazy { folder, names, loaded } => loaded.get_or_init(|| load_named(folder, names)).as_ref(),
+            FontSlot::Emoji { loaded } => loaded
+                .get_or_init(|| Self::emoji_raw_bytes_from(folder, emoji_bytes).and_then(|bytes| FontRef::try_from_slice(bytes).ok()).map(LoadedFont::from_font))
+                .as_ref(),
+        }
+    }
+
+    fn scale_loaded(loaded: &LoadedFont, size: f32) -> PxScale {
+        PxScale::from(size * loaded.em_to_line)
+    }
+
+    fn draw_scale_loaded(loaded: &LoadedFont, size: f32) -> PxScale {
+        let scale = Self::scale_loaded(loaded, size);
+        let x_height = loaded.x_height * scale.y;
         if x_height < 3.0 || x_height > 40.0 {
             return scale;
         }
@@ -450,62 +576,74 @@ impl TextRenderer {
     }
 
     fn glyph_for(&self, c: char, weight: Weight) -> Option<(usize, GlyphId)> {
+        let code = c as u32;
+        if (32..127).contains(&code) {
+            if let Some(entry) = self.ascii[weight as usize][(code - 32) as usize] {
+                return Some(entry);
+            }
+        }
         if invisible(c) {
             return None;
         }
         let chain = self.chain(weight);
         for &index in chain {
-            let id = self.fonts[index].glyph_id(c);
-            if id.0 != 0 {
-                return Some((index, id));
+            if let Some(loaded) = self.slot(index) {
+                let id = loaded.font.glyph_id(c);
+                if id.0 != 0 {
+                    return Some((index, id));
+                }
             }
         }
-        if (0x1F000..=0x1FAFF).contains(&(c as u32)) {
+        if (0x1F000..=0x1FAFF).contains(&code) {
             return None;
         }
-        chain.first().map(|&index| (index, self.fonts[index].glyph_id(c)))
+        chain.iter().find_map(|&index| self.slot(index).map(|loaded| (index, loaded.font.glyph_id(c))))
     }
 
     pub fn ascent(&self, size: f32, weight: Weight) -> f32 {
-        self.chain(weight).first().map(|&i| self.fonts[i].as_scaled(self.scale(i, size)).ascent()).unwrap_or(size)
+        self.chain(weight)
+            .iter()
+            .find_map(|&index| self.slot(index).map(|loaded| loaded.font.as_scaled(Self::scale_loaded(loaded, size)).ascent()))
+            .unwrap_or(size)
     }
 
     pub fn top_for_middle(&self, middle: f32, size: f32, weight: Weight) -> f32 {
         let cap = self
             .glyph_for('H', weight)
-            .and_then(|(font, id)| {
-                let scaled = self.fonts[font].as_scaled(self.scale(font, size));
-                self.fonts[font].outline(id).map(|outline| (outline.bounds.max.y - outline.bounds.min.y).abs() * scaled.scale().y / self.fonts[font].height_unscaled())
-            })
+            .and_then(|(font, _)| self.slot(font).and_then(|loaded| loaded.cap_height.map(|ratio| ratio * size * loaded.em_to_line)))
             .unwrap_or(size * 0.7);
         middle + cap / 2.0 - self.ascent(size, weight)
     }
 
     pub fn emoji_top_for_middle(&mut self, text: &str, middle: f32, size: f32) -> f32 {
-        let Some(index) = self.emoji.as_ref().map(|e| e.index) else { return middle - size * 0.62 };
+        let Some(index) = self.emoji_font().map(|e| e.index) else { return middle - size * 0.62 };
         let Some((_, font, id)) = self.glyphs(text, Weight::Regular).find(|(_, font, _)| *font == index) else { return middle - size * 0.62 };
-        if !self.emoji.as_ref().is_some_and(|e| e.face.is_color_glyph(ttf_parser::GlyphId(id.0))) {
+        let ascent = self.ascent(size, Weight::Regular);
+        let Some(emoji) = Self::emoji_font_from(&self.folder, self.emoji_index, &self.emoji_bytes, &self.emoji) else { return middle - size * 0.62 };
+        if !emoji.face.is_color_glyph(ttf_parser::GlyphId(id.0)) {
             return middle - size * 0.62;
         }
-        let scale = self.scale(font, size);
+        let Some(loaded) = Self::slot_from(&self.slots, &self.folder, &self.emoji_bytes, font) else { return middle - size * 0.62 };
+        let scale = Self::scale_loaded(loaded, size);
         let size_key = (size * 4.0).round() as u16;
         let key = (id.0, size_key);
-        if !self.colour_cache.contains_key(&key) {
-            if self.colour_cache.len() >= COLOUR_CACHE_LIMIT {
-                self.colour_cache.clear();
-            }
-            let pixels_per_unit = scale.y / self.fonts[font].height_unscaled();
-            let face = &self.emoji.as_ref().unwrap().face;
-            self.colour_cache.insert(key, render_colour_glyph(face, id, pixels_per_unit));
+        let pixels_per_unit = scale.y / loaded.font.height_unscaled();
+        let face = &emoji.face;
+        if self.colour_cache.len() >= COLOUR_CACHE_LIMIT && !self.colour_cache.contains_key(&key) {
+            self.colour_cache.clear();
         }
-        match self.colour_cache.get(&key) {
-            Some(Some(glyph)) => middle - glyph.top as f32 - glyph.image.height() as f32 / 2.0 - self.ascent(size, Weight::Regular),
-            _ => middle - size * 0.62,
+        let entry = self.colour_cache.entry(key).or_insert_with(|| render_colour_glyph(face, id, pixels_per_unit));
+        match entry {
+            Some(glyph) => middle - glyph.top as f32 - glyph.image.height() as f32 / 2.0 - ascent,
+            None => middle - size * 0.62,
         }
     }
 
     fn glyphs<'r, 't>(&'r self, text: &'t str, weight: Weight) -> Glyphs<'r, 't> {
-        let Some(emoji) = self.emoji.as_ref().filter(|_| text.chars().any(|c| c as u32 >= 0x2000)) else {
+        if text.is_ascii() || !text.chars().any(|c| c as u32 >= 0x2000) {
+            return Glyphs::Plain { renderer: self, chars: text.char_indices(), weight };
+        }
+        let Some(emoji) = self.emoji_font() else {
             return Glyphs::Plain { renderer: self, chars: text.char_indices(), weight };
         };
         let mut glyphs = Vec::new();
@@ -547,33 +685,44 @@ impl TextRenderer {
     }
 
     pub fn measure(&self, text: &str, size: f32, weight: Weight) -> f32 {
+        if text.is_empty() {
+            return 0.0;
+        }
+        let mut total = 0.0f32;
         let mut previous: Option<(usize, GlyphId)> = None;
-        self.glyphs(text, weight)
-            .map(|(_, font, id)| {
-                let scaled = self.fonts[font].as_scaled(self.scale(font, size));
-                let kern = previous.filter(|(f, _)| *f == font).map_or(0.0, |(_, before)| scaled.kern(before, id));
-                previous = Some((font, id));
-                scaled.h_advance(id) + kern
-            })
-            .sum()
+        for (_, font, id) in self.glyphs(text, weight) {
+            let Some(loaded) = self.slot(font) else { continue };
+            let scaled = loaded.font.as_scaled(Self::scale_loaded(loaded, size));
+            if let Some((_, before)) = previous.filter(|(f, _)| *f == font) {
+                total += scaled.kern(before, id);
+            }
+            previous = Some((font, id));
+            total += scaled.h_advance(id);
+        }
+        total
     }
 
-    pub fn fit<'t>(&self, text: &'t str, size: f32, weight: Weight, max_width: f32) -> Cow<'t, str> {
-        if self.measure(text, size, weight) <= max_width {
-            return Cow::Borrowed(text);
-        }
+    fn truncate(&self, text: &str, size: f32, weight: Weight, max_width: f32) -> String {
         let ellipsis = self.measure("\u{2026}", size, weight);
         let mut width = 0.0;
         let mut end = 0;
-        for (after, f, id) in self.glyphs(text, weight) {
-            let advance = self.fonts[f].as_scaled(self.scale(f, size)).h_advance(id);
+        for (after, font, id) in self.glyphs(text, weight) {
+            let Some(loaded) = self.slot(font) else { continue };
+            let advance = loaded.font.as_scaled(Self::scale_loaded(loaded, size)).h_advance(id);
             if width + advance + ellipsis > max_width {
                 break;
             }
             width += advance;
             end = after;
         }
-        Cow::Owned(format!("{}\u{2026}", text[..end].trim_end()))
+        format!("{}\u{2026}", text[..end].trim_end())
+    }
+
+    pub fn fit<'t>(&self, text: &'t str, size: f32, weight: Weight, max_width: f32) -> Cow<'t, str> {
+        if self.measure(text, size, weight) <= max_width {
+            return Cow::Borrowed(text);
+        }
+        Cow::Owned(self.truncate(text, size, weight, max_width))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -581,7 +730,8 @@ impl TextRenderer {
         let mut pen = 0.0;
         let mut start = 0;
         for (after, font, id) in self.glyphs(text, weight) {
-            let advance = self.fonts[font].as_scaled(self.scale(font, size)).h_advance(id);
+            let Some(loaded) = self.slot(font) else { continue };
+            let advance = loaded.font.as_scaled(Self::scale_loaded(loaded, size)).h_advance(id);
             if x < pen + advance / 2.0 {
                 return start;
             }
@@ -608,23 +758,66 @@ impl TextRenderer {
         max_width: f32,
         align: Align,
     ) -> f32 {
-        let fitted = self.fit(text, size, weight, max_width).into_owned();
-        let width = self.measure(&fitted, size, weight);
+        if text.is_empty() {
+            return 0.0;
+        }
+        let unbounded_left = align == Align::Left && max_width >= 1_000_000.0;
+        let mut owned: Option<String> = None;
+        let measured = if unbounded_left {
+            0.0
+        } else {
+            let raw = self.measure(text, size, weight);
+            if raw <= max_width {
+                raw
+            } else {
+                let truncated = self.truncate(text, size, weight, max_width);
+                let width = self.measure(&truncated, size, weight);
+                owned = Some(truncated);
+                width
+            }
+        };
+        let drawn = owned.as_deref().unwrap_or(text);
         let start = match align {
             Align::Left => x,
-            Align::Center => x + (max_width - width) / 2.0,
-            Align::Right => x + max_width - width,
+            Align::Center => x + (max_width - measured) / 2.0,
+            Align::Right => x + max_width - measured,
         };
-        let baseline = (y + self.ascent(size, weight)).round();
+        let baseline = (y + self.ascent(size, weight)).round() as i32;
         let size_key = (size * 4.0).round() as u16;
         let mut pen = start;
         let mut previous: Option<(usize, GlyphId)> = None;
         let premultiplied = color.premultiply().to_color_u8();
-        let mut shaped = match self.glyphs(&fitted, weight) {
+        let (pw, ph) = (pixmap.width() as i32, pixmap.height() as i32);
+        let bounds = match active_clip(pixmap) {
+            Some(clip) => (clip.x0, clip.y0, clip.x1, clip.y1, clip.fade),
+            None => (0, 0, pw, ph, 0),
+        };
+        let tables = gamma_tables();
+        let source = [premultiplied.red() as u32, premultiplied.green() as u32, premultiplied.blue() as u32, premultiplied.alpha() as u32];
+        let straight = |c: u32| if source[3] == 0 { 0 } else { tables.to_light[(c * 255 / source[3]).min(255) as usize] as u32 };
+        let light_rgb = [straight(source[0]), straight(source[1]), straight(source[2])];
+        let dark_ink = self::light() && source[0] + source[1] + source[2] < 3 * source[3] / 2;
+        let style = CoverageStyle { source, light_rgb, dark_ink, bounds, tables };
+
+        let mut shaped = match self.glyphs(drawn, weight) {
             Glyphs::Shaped(glyphs) => Some(glyphs),
             Glyphs::Plain { .. } => None,
         };
-        let mut chars = fitted.chars();
+        let mut chars = drawn.chars();
+        let slots = &self.slots;
+        let folder = &self.folder;
+        let emoji_bytes = &self.emoji_bytes;
+        let emoji_slot = &self.emoji;
+        let emoji_index = self.emoji_index;
+        let ascii = &self.ascii;
+        let chain = match weight {
+            Weight::Regular => &self.regular_chain,
+            Weight::Bold => &self.bold_chain,
+            Weight::Mono => &self.mono_chain,
+        };
+        let cache = &mut self.cache;
+        let colour_cache = &mut self.colour_cache;
+        let mut current_font: Option<(usize, &LoadedFont, PxScale)> = None;
         loop {
             let (font, id) = match shaped.as_mut() {
                 Some(glyphs) => match glyphs.next() {
@@ -633,41 +826,74 @@ impl TextRenderer {
                 },
                 None => {
                     let Some(c) = chars.next() else { break };
-                    let Some(glyph) = self.glyph_for(c, weight) else { continue };
+                    let code = c as u32;
+                    let glyph = if (32..127).contains(&code) {
+                        ascii[weight as usize][(code - 32) as usize]
+                    } else {
+                        None
+                    };
+                    let glyph = glyph.or_else(|| {
+                        if invisible(c) {
+                            return None;
+                        }
+                        for &index in chain {
+                            if let Some(loaded) = Self::slot_from(slots, folder, emoji_bytes, index) {
+                                let id = loaded.font.glyph_id(c);
+                                if id.0 != 0 {
+                                    return Some((index, id));
+                                }
+                            }
+                        }
+                        if (0x1F000..=0x1FAFF).contains(&code) {
+                            return None;
+                        }
+                        chain.iter().find_map(|&index| Self::slot_from(slots, folder, emoji_bytes, index).map(|loaded| (index, loaded.font.glyph_id(c))))
+                    });
+                    let Some(glyph) = glyph else { continue };
                     glyph
                 }
             };
-            let scale = self.scale(font, size);
-            let advance = self.fonts[font].as_scaled(scale).h_advance(id);
+            let (loaded, scale) = match current_font {
+                Some((cached_font, loaded, scale)) if cached_font == font => (loaded, scale),
+                _ => {
+                    let Some(loaded) = Self::slot_from(slots, folder, emoji_bytes, font) else { continue };
+                    let scale = Self::scale_loaded(loaded, size);
+                    current_font = Some((font, loaded, scale));
+                    (loaded, scale)
+                }
+            };
+            let scaled = loaded.font.as_scaled(scale);
+            let advance = scaled.h_advance(id);
             if let Some((_, previous_id)) = previous.filter(|(f, _)| *f == font) {
-                pen += self.fonts[font].as_scaled(scale).kern(previous_id, id);
+                pen += scaled.kern(previous_id, id);
             }
             previous = Some((font, id));
-            if let Some(emoji) = self.emoji.as_ref().filter(|e| e.index == font && e.face.is_color_glyph(ttf_parser::GlyphId(id.0))) {
-                let key = (id.0, size_key);
-                if !self.colour_cache.contains_key(&key) {
-                    if self.colour_cache.len() >= COLOUR_CACHE_LIMIT {
-                        self.colour_cache.clear();
+            if font == emoji_index {
+                if let Some(emoji) = Self::emoji_font_from(folder, emoji_index, emoji_bytes, emoji_slot).filter(|e| e.face.is_color_glyph(ttf_parser::GlyphId(id.0))) {
+                    let key = (id.0, size_key);
+                    let pixels_per_unit = scale.y / loaded.font.height_unscaled();
+                    let face = &emoji.face;
+                    if colour_cache.len() >= COLOUR_CACHE_LIMIT && !colour_cache.contains_key(&key) {
+                        colour_cache.clear();
                     }
-                    let pixels_per_unit = scale.y / self.fonts[font].height_unscaled();
-                    self.colour_cache.insert(key, render_colour_glyph(&emoji.face, id, pixels_per_unit));
+                    let entry = colour_cache.entry(key).or_insert_with(|| render_colour_glyph(face, id, pixels_per_unit));
+                    if let Some(glyph) = entry {
+                        blend_pixmap(pixmap, &glyph.image, pen.round() as i32 + glyph.left, baseline + glyph.top, color.alpha());
+                    }
+                    pen += advance;
+                    continue;
                 }
-                if let Some(Some(glyph)) = self.colour_cache.get(&key) {
-                    blend_pixmap(pixmap, &glyph.image, pen.round() as i32 + glyph.left, baseline as i32 + glyph.top, color.alpha());
-                }
-                pen += advance;
-                continue;
             }
             let quarters = (pen * 4.0).round();
             let whole = (quarters / 4.0).floor();
             let quarter = (quarters - whole * 4.0) as u8;
             let key = (font as u8, id.0, size_key, quarter);
-            if !self.cache.contains_key(&key) {
-                if self.cache.len() >= GLYPH_CACHE_LIMIT {
-                    self.cache.clear();
-                }
-                let glyph = id.with_scale_and_position(self.draw_scale(font, size), ab_glyph::point(quarter as f32 / 4.0, 0.0));
-                let image = self.fonts[font].outline_glyph(glyph).map(|outlined| {
+            if cache.len() >= GLYPH_CACHE_LIMIT && !cache.contains_key(&key) {
+                cache.clear();
+            }
+            let entry = cache.entry(key).or_insert_with(|| {
+                let glyph = id.with_scale_and_position(Self::draw_scale_loaded(loaded, size), ab_glyph::point(quarter as f32 / 4.0, 0.0));
+                loaded.font.outline_glyph(glyph).map(|outlined| {
                     let bounds = outlined.px_bounds();
                     let (w, h) = (bounds.width() as usize, bounds.height() as usize);
                     let mut coverage = vec![0u8; w * h];
@@ -678,15 +904,14 @@ impl TextRenderer {
                         }
                     });
                     GlyphImage { left: bounds.min.x as i32, top: bounds.min.y as i32, width: w, height: h, coverage }
-                });
-                self.cache.insert(key, image);
-            }
-            if let Some(Some(image)) = self.cache.get(&key) {
-                blend_coverage(pixmap, image, whole as i32 + image.left, baseline as i32 + image.top, premultiplied);
+                })
+            });
+            if let Some(image) = entry {
+                blend_coverage(pixmap, image, whole as i32 + image.left, baseline + image.top, &style);
             }
             pen += advance;
         }
-        width
+        if unbounded_left { pen - start } else { measured }
     }
 }
 
@@ -694,67 +919,105 @@ const TEXT_GAMMA: f32 = 1.8;
 
 struct GammaTables {
     to_light: [u16; 256],
-    to_value: Vec<u8>,
+    to_value: [u8; 4096],
 }
 
 fn gamma_tables() -> &'static GammaTables {
-    static TABLES: std::sync::OnceLock<GammaTables> = std::sync::OnceLock::new();
+    static TABLES: OnceLock<GammaTables> = OnceLock::new();
     TABLES.get_or_init(|| {
         let mut to_light = [0u16; 256];
         for (v, light) in to_light.iter_mut().enumerate() {
             *light = ((v as f32 / 255.0).powf(TEXT_GAMMA) * 4095.0).round() as u16;
         }
-        let to_value = (0..4096).map(|l| ((l as f32 / 4095.0).powf(1.0 / TEXT_GAMMA) * 255.0).round() as u8).collect();
+        let mut to_value = [0u8; 4096];
+        for (l, value) in to_value.iter_mut().enumerate() {
+            *value = ((l as f32 / 4095.0).powf(1.0 / TEXT_GAMMA) * 255.0).round() as u8;
+        }
         GammaTables { to_light, to_value }
     })
 }
 
-fn blend_coverage(pixmap: &mut Pixmap, glyph: &GlyphImage, x: i32, y: i32, color: tiny_skia::PremultipliedColorU8) {
-    let (pw, ph) = (pixmap.width() as i32, pixmap.height() as i32);
-    let (left, top, right, bottom, fade) = match active_clip(pixmap) {
-        Some(clip) => (clip.x0, clip.y0, clip.x1, clip.y1, clip.fade),
-        None => (0, 0, pw, ph, 0),
-    };
-    let data = pixmap.data_mut();
-    let source = [color.red() as u32, color.green() as u32, color.blue() as u32, color.alpha() as u32];
-    let tables = gamma_tables();
-    let straight = |c: u32| if source[3] == 0 { 0 } else { tables.to_light[(c * 255 / source[3]).min(255) as usize] as u32 };
-    let light = [straight(source[0]), straight(source[1]), straight(source[2])];
-    let dark_ink = self::light() && source[0] + source[1] + source[2] < 3 * source[3] / 2;
-    if x >= right || y >= bottom || x + glyph.width as i32 <= left || y + glyph.height as i32 <= top {
+struct CoverageStyle<'a> {
+    source: [u32; 4],
+    light_rgb: [u32; 3],
+    dark_ink: bool,
+    bounds: (i32, i32, i32, i32, i32),
+    tables: &'a GammaTables,
+}
+
+fn blend_coverage(pixmap: &mut Pixmap, glyph: &GlyphImage, x: i32, y: i32, style: &CoverageStyle) {
+    let (left, top, right, bottom, fade) = style.bounds;
+    let gy0 = (top - y).max(0);
+    let gy1 = (bottom - y).min(glyph.height as i32);
+    let gx0 = (left - x).max(0);
+    let gx1 = (right - x).min(glyph.width as i32);
+    if gx0 >= gx1 || gy0 >= gy1 {
         return;
     }
-    for gy in 0..glyph.height as i32 {
-        let py = y + gy;
-        if py < top || py >= bottom {
-            continue;
-        }
-        for gx in 0..glyph.width as i32 {
-            let px = x + gx;
-            if px < left || px >= right {
-                continue;
-            }
-            let mut coverage = glyph.coverage[(gy as usize) * glyph.width + gx as usize] as u32;
-            if fade > 0 && px >= right - fade {
-                coverage = coverage * (right - px) as u32 / fade as u32;
-            }
-            if coverage == 0 {
-                continue;
-            }
-            let i = ((py * pw + px) * 4) as usize;
-            let alpha = source[3] * coverage / 255;
-            let keep = 255 - alpha;
-            if data[i + 3] == 255 && !dark_ink {
-                for channel in 0..3 {
-                    let under = tables.to_light[data[i + channel] as usize] as u32;
-                    let mixed = (light[channel] * alpha + under * keep) / 255;
-                    data[i + channel] = tables.to_value[mixed.min(4095) as usize];
+    let pw = pixmap.width() as usize;
+    let data = pixmap.data_mut();
+    let source = style.source;
+    let light = style.light_rgb;
+    let dark_ink = style.dark_ink;
+    let tables = style.tables;
+    if fade == 0 {
+        for gy in gy0..gy1 {
+            let py = (y + gy) as usize;
+            let row_cov = gy as usize * glyph.width;
+            let row_dst = py * pw;
+            for gx in gx0..gx1 {
+                let coverage = glyph.coverage[row_cov + gx as usize] as u32;
+                if coverage == 0 {
+                    continue;
                 }
-                continue;
+                let i = (row_dst + (x + gx) as usize) * 4;
+                let alpha = source[3] * coverage / 255;
+                let keep = 255 - alpha;
+                if data[i + 3] == 255 && !dark_ink {
+                    for channel in 0..3 {
+                        let under = tables.to_light[data[i + channel] as usize] as u32;
+                        let mixed = (light[channel] * alpha + under * keep) / 255;
+                        data[i + channel] = tables.to_value[mixed.min(4095) as usize];
+                    }
+                    continue;
+                }
+                for channel in 0..4 {
+                    let src = source[channel] * coverage / 255;
+                    data[i + channel] = (src + data[i + channel] as u32 * keep / 255).min(255) as u8;
+                }
             }
-            for channel in 0..4 {
-                let src = source[channel] * coverage / 255;
-                data[i + channel] = (src + data[i + channel] as u32 * keep / 255).min(255) as u8;
+        }
+    } else {
+        let fade_start = right - fade;
+        let fade_u32 = fade as u32;
+        for gy in gy0..gy1 {
+            let py = (y + gy) as usize;
+            let row_cov = gy as usize * glyph.width;
+            let row_dst = py * pw;
+            for gx in gx0..gx1 {
+                let px = x + gx;
+                let mut coverage = glyph.coverage[row_cov + gx as usize] as u32;
+                if px >= fade_start {
+                    coverage = coverage * (right - px) as u32 / fade_u32;
+                }
+                if coverage == 0 {
+                    continue;
+                }
+                let i = (row_dst + px as usize) * 4;
+                let alpha = source[3] * coverage / 255;
+                let keep = 255 - alpha;
+                if data[i + 3] == 255 && !dark_ink {
+                    for channel in 0..3 {
+                        let under = tables.to_light[data[i + channel] as usize] as u32;
+                        let mixed = (light[channel] * alpha + under * keep) / 255;
+                        data[i + channel] = tables.to_value[mixed.min(4095) as usize];
+                    }
+                    continue;
+                }
+                for channel in 0..4 {
+                    let src = source[channel] * coverage / 255;
+                    data[i + channel] = (src + data[i + channel] as u32 * keep / 255).min(255) as u8;
+                }
             }
         }
     }

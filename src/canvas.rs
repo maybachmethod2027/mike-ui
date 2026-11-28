@@ -2,7 +2,40 @@ use crate::clip::{active_clip, clip_mask};
 use crate::color::*;
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::hash::{BuildHasherDefault, Hasher};
 use tiny_skia::{Color, FillRule, FilterQuality, GradientStop, IntRect, LinearGradient, Paint, Path, PathBuilder, Pattern, Pixmap, Point, Rect, SpreadMode, Stroke, Transform};
+
+#[derive(Default)]
+struct FastHasher(u64);
+
+impl Hasher for FastHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        for &byte in bytes {
+            self.0 = (self.0 ^ byte as u64).wrapping_mul(0x0000_0100_0000_01B3);
+        }
+    }
+
+    fn write_u64(&mut self, value: u64) {
+        self.0 = (self.0.rotate_left(5) ^ value).wrapping_mul(0x517C_C1B7_2722_0A95);
+    }
+
+    fn write_u32(&mut self, value: u32) {
+        self.write_u64(value as u64);
+    }
+}
+
+fn hash_bytes(bytes: &[u8]) -> u64 {
+    let mut hash = 0xCBF2_9CE4_8422_2325u64;
+    for &byte in bytes {
+        hash ^= byte as u64;
+        hash = hash.wrapping_mul(0x0000_0100_0000_01B3);
+    }
+    hash
+}
 
 pub(crate) fn solid(color: Color) -> Paint<'static> {
     let mut paint = Paint::default();
@@ -95,9 +128,6 @@ fn fill_whole_rect(pixmap: &mut Pixmap, x: f32, y: f32, w: f32, h: f32, color: C
     let channel = |v: f32| (v * 255.0 + 0.5) as u16;
     let source = [channel(premultiplied.red()), channel(premultiplied.green()), channel(premultiplied.blue()), channel(premultiplied.alpha())];
     let keep = 255 - source[3];
-    if keep != 0 && w * h > 4096.0 {
-        return false;
-    }
     let (width, height) = (pixmap.width() as i32, pixmap.height() as i32);
     let (mut left, mut top) = ((x.round() as i32).max(0), (y.round() as i32).max(0));
     let (mut right, mut bottom) = (((x + w).round() as i32).min(width), ((y + h).round() as i32).min(height));
@@ -110,6 +140,9 @@ fn fill_whole_rect(pixmap: &mut Pixmap, x: f32, y: f32, w: f32, h: f32, color: C
     if left >= right || top >= bottom {
         return true;
     }
+    if source[3] == 0 {
+        return true;
+    }
     let opaque = source.map(|v| v as u8);
     let stride = width as usize * 4;
     let data = pixmap.data_mut();
@@ -120,13 +153,72 @@ fn fill_whole_rect(pixmap: &mut Pixmap, x: f32, y: f32, w: f32, h: f32, color: C
             span.chunks_exact_mut(4).for_each(|pixel| pixel.copy_from_slice(&opaque));
             continue;
         }
-        for pixel in span.chunks_exact_mut(4) {
+        let done = fill_span_wide(span, source, keep);
+        for pixel in span[done..].chunks_exact_mut(4) {
             for (value, source) in pixel.iter_mut().zip(source) {
                 *value = (source + ((*value as u16 * keep + 255) >> 8)) as u8;
             }
         }
     }
     true
+}
+
+#[cfg(target_arch = "x86_64")]
+fn fill_span_wide(span: &mut [u8], source: [u16; 4], keep: u16) -> usize {
+    unsafe {
+        if wide_lanes() {
+            fill_span_avx2(span, source, keep)
+        } else {
+            fill_span_sse2(span, source, keep)
+        }
+    }
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+fn fill_span_wide(_: &mut [u8], _: [u16; 4], _: u16) -> usize {
+    0
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse2")]
+unsafe fn fill_span_sse2(span: &mut [u8], source: [u16; 4], keep: u16) -> usize {
+    use std::arch::x86_64::*;
+    let length = span.len() / 16 * 16;
+    let zero = _mm_setzero_si128();
+    let keep_v = _mm_set1_epi16(keep as i16);
+    let round = _mm_set1_epi16(255);
+    let [r, g, b, a] = source.map(|v| v as i16);
+    let src = _mm_set_epi16(a, b, g, r, a, b, g, r);
+    let blend = |dst: __m128i| _mm_add_epi16(src, _mm_srli_epi16(_mm_add_epi16(_mm_mullo_epi16(dst, keep_v), round), 8));
+    let mut at = 0;
+    while at < length {
+        let place = span.as_mut_ptr().add(at) as *mut __m128i;
+        let bytes = _mm_loadu_si128(place);
+        _mm_storeu_si128(place, _mm_packus_epi16(blend(_mm_unpacklo_epi8(bytes, zero)), blend(_mm_unpackhi_epi8(bytes, zero))));
+        at += 16;
+    }
+    length
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn fill_span_avx2(span: &mut [u8], source: [u16; 4], keep: u16) -> usize {
+    use std::arch::x86_64::*;
+    let length = span.len() / 32 * 32;
+    let zero = _mm256_setzero_si256();
+    let keep_v = _mm256_set1_epi16(keep as i16);
+    let round = _mm256_set1_epi16(255);
+    let [r, g, b, a] = source.map(|v| v as i16);
+    let src = _mm256_set_epi16(a, b, g, r, a, b, g, r, a, b, g, r, a, b, g, r);
+    let blend = |dst: __m256i| _mm256_add_epi16(src, _mm256_srli_epi16(_mm256_add_epi16(_mm256_mullo_epi16(dst, keep_v), round), 8));
+    let mut at = 0;
+    while at < length {
+        let place = span.as_mut_ptr().add(at) as *mut __m256i;
+        let bytes = _mm256_loadu_si256(place);
+        _mm256_storeu_si256(place, _mm256_packus_epi16(blend(_mm256_unpacklo_epi8(bytes, zero)), blend(_mm256_unpackhi_epi8(bytes, zero))));
+        at += 32;
+    }
+    length
 }
 
 pub fn draw_image(pixmap: &mut Pixmap, image: &Pixmap, x: f32, y: f32, w: f32, h: f32, radius: f32) {
@@ -176,7 +268,7 @@ struct KeptKey {
 
 #[derive(Default)]
 struct KeptPictures {
-    pictures: HashMap<KeptKey, (Pixmap, u64)>,
+    pictures: HashMap<KeptKey, (Pixmap, u64), BuildHasherDefault<FastHasher>>,
     frame: u64,
 }
 
@@ -194,7 +286,7 @@ pub fn next_frame() {
 }
 
 pub fn forget_kept() {
-    KEPT.with(|kept| kept.borrow_mut().pictures = HashMap::new());
+    KEPT.with(|kept| kept.borrow_mut().pictures = HashMap::default());
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -206,25 +298,20 @@ pub fn draw_image_kept(target: &mut Pixmap, image: &Pixmap, key: &str, x: f32, y
     if w < 1.0 || h < 1.0 || opacity <= 0.0 {
         return;
     }
-    let source = {
-        use std::hash::{Hash, Hasher};
-        let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        key.hash(&mut hasher);
-        hasher.finish()
-    };
+    let source = hash_bytes(key.as_bytes());
     let key = KeptKey { source, source_w: image.width(), source_h: image.height(), w: w as u32, h: h as u32, radius: (radius * 4.0).round().max(0.0) as u32 };
     KEPT.with(|kept| {
         let mut kept = kept.borrow_mut();
         let frame = kept.frame;
-        if !kept.pictures.contains_key(&key) {
-            let Some(mut picture) = Pixmap::new(key.w, key.h) else { return };
-            draw_image(&mut picture, image, 0.0, 0.0, w, h, radius);
-            kept.pictures.insert(key, (picture, frame));
-        }
         if let Some((picture, used)) = kept.pictures.get_mut(&key) {
             *used = frame;
             blend_pixmap(target, picture, x as i32, y as i32, opacity);
+            return;
         }
+        let Some(mut picture) = Pixmap::new(key.w, key.h) else { return };
+        draw_image(&mut picture, image, 0.0, 0.0, w, h, radius);
+        blend_pixmap(target, &picture, x as i32, y as i32, opacity);
+        kept.pictures.insert(key, (picture, frame));
     });
 }
 
@@ -261,46 +348,106 @@ pub fn backdrop_source(image: &Pixmap) -> Pixmap {
     small
 }
 
+thread_local! {
+    static BLUR_LINE: RefCell<Vec<u32>> = const { RefCell::new(Vec::new()) };
+    static SHADE_AMOUNTS: RefCell<Vec<[u16; 4]>> = const { RefCell::new(Vec::new()) };
+}
+
 fn box_blur(pixmap: &mut Pixmap, radius: usize, passes: usize) {
     if radius == 0 {
         return;
     }
     let (w, h) = (pixmap.width() as usize, pixmap.height() as usize);
     let data = pixmap.data_mut();
-    let mut line = vec![0u32; w.max(h) * 4];
-    let window = (2 * radius + 1) as u32;
-    for _ in 0..passes {
-        for (length, count, stride, step) in [(w, h, w * 4, 4), (h, w, 4, w * 4)] {
-            for index in 0..count {
-                let base = index * stride;
-                for i in 0..length {
-                    for c in 0..4 {
-                        line[i * 4 + c] = data[base + i * step + c] as u32;
+    let window = (2 * radius + 1) as u64;
+    let reciprocal = ((1u64 << 32) + window - 1) / window;
+    BLUR_LINE.with(|scratch| {
+        let mut line = scratch.borrow_mut();
+        let needed = w.max(h) * 4;
+        if line.len() < needed {
+            line.resize(needed, 0);
+        }
+        for _ in 0..passes {
+            for (length, count, stride, step) in [(w, h, w * 4, 4), (h, w, 4, w * 4)] {
+                for index in 0..count {
+                    let base = index * stride;
+                    for i in 0..length {
+                        let at = base + i * step;
+                        line[i * 4] = data[at] as u32;
+                        line[i * 4 + 1] = data[at + 1] as u32;
+                        line[i * 4 + 2] = data[at + 2] as u32;
+                        line[i * 4 + 3] = data[at + 3] as u32;
                     }
-                }
-                let mut sum = [0u32; 4];
-                for i in 0..=radius.min(length - 1) {
-                    for c in 0..4 {
-                        sum[c] += line[i * 4 + c];
-                    }
-                }
-                for i in 0..length {
-                    for c in 0..4 {
-                        data[base + i * step + c] = (sum[c] / window) as u8;
-                    }
-                    let (add, remove) = (i + radius + 1, i as isize - radius as isize);
-                    for c in 0..4 {
-                        if add < length {
-                            sum[c] += line[add * 4 + c];
+                    let mut sum = [0u32; 4];
+                    for i in 0..=radius.min(length - 1) {
+                        for c in 0..4 {
+                            sum[c] += line[i * 4 + c];
                         }
-                        if remove >= 0 {
-                            sum[c] -= line[remove as usize * 4 + c];
+                    }
+                    for i in 0..length {
+                        let at = base + i * step;
+                        for c in 0..4 {
+                            data[at + c] = ((sum[c] as u64 * reciprocal) >> 32) as u8;
+                        }
+                        let add = i + radius + 1;
+                        if add < length {
+                            let a = add * 4;
+                            sum[0] += line[a];
+                            sum[1] += line[a + 1];
+                            sum[2] += line[a + 2];
+                            sum[3] += line[a + 3];
+                        }
+                        if i >= radius {
+                            let r = (i - radius) * 4;
+                            sum[0] -= line[r];
+                            sum[1] -= line[r + 1];
+                            sum[2] -= line[r + 2];
+                            sum[3] -= line[r + 3];
                         }
                     }
                 }
             }
         }
+    });
+}
+
+fn box_blur_alpha(data: &mut [u8], w: usize, h: usize, radius: usize, passes: usize) {
+    if radius == 0 || w == 0 || h == 0 {
+        return;
     }
+    let window = (2 * radius + 1) as u64;
+    let reciprocal = ((1u64 << 32) + window - 1) / window;
+    BLUR_LINE.with(|scratch| {
+        let mut line = scratch.borrow_mut();
+        let needed = w.max(h);
+        if line.len() < needed {
+            line.resize(needed, 0);
+        }
+        for _ in 0..passes {
+            for (length, count, stride, step) in [(w, h, w, 1), (h, w, 1, w)] {
+                for index in 0..count {
+                    let base = index * stride;
+                    for i in 0..length {
+                        line[i] = data[base + i * step] as u32;
+                    }
+                    let mut sum = 0u32;
+                    for i in 0..=radius.min(length - 1) {
+                        sum += line[i];
+                    }
+                    for i in 0..length {
+                        data[base + i * step] = ((sum as u64 * reciprocal) >> 32) as u8;
+                        let add = i + radius + 1;
+                        if add < length {
+                            sum += line[add];
+                        }
+                        if i >= radius {
+                            sum -= line[i - radius];
+                        }
+                    }
+                }
+            }
+        }
+    });
 }
 
 pub fn blurred(image: &Pixmap, radius: usize) -> Option<Pixmap> {
@@ -342,7 +489,10 @@ pub fn reflect_below(target: &mut Pixmap, x0: i32, x1: i32, floor: i32, height: 
         }
         let from = ((floor - 1 - k) * target_w + x0) as usize * 4;
         let to = (k * target_w + x0) as usize * 4;
-        for (out, pixel) in below[to..to + length].chunks_exact_mut(4).zip(above[from..from + length].chunks_exact(4)) {
+        let out_span = &mut below[to..to + length];
+        let src_span = &above[from..from + length];
+        let done = reflect_span_wide(out_span, src_span, f);
+        for (out, pixel) in out_span[done..].chunks_exact_mut(4).zip(src_span[done..].chunks_exact(4)) {
             let room = 255 - out[3] as u32;
             if pixel[3] == 0 || room == 0 {
                 continue;
@@ -355,6 +505,82 @@ pub fn reflect_below(target: &mut Pixmap, x0: i32, x1: i32, floor: i32, height: 
     }
 }
 
+#[cfg(target_arch = "x86_64")]
+fn reflect_span_wide(out: &mut [u8], source: &[u8], f: u32) -> usize {
+    unsafe {
+        if wide_lanes() {
+            reflect_span_avx2(out, source, f)
+        } else {
+            reflect_span_sse2(out, source, f)
+        }
+    }
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+fn reflect_span_wide(_: &mut [u8], _: &[u8], _: u32) -> usize {
+    0
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse2")]
+unsafe fn reflect_span_sse2(out: &mut [u8], source: &[u8], f: u32) -> usize {
+    use std::arch::x86_64::*;
+    let length = out.len().min(source.len()) / 16 * 16;
+    let zero = _mm_setzero_si128();
+    let full = _mm_set1_epi16(255);
+    let factor = _mm_set1_epi16(f as i16);
+    let spread = _mm_set1_epi16(257);
+    let mix = |dst: __m128i, src: __m128i| {
+        let out_a = _mm_shufflehi_epi16(_mm_shufflelo_epi16(dst, 0xFF), 0xFF);
+        let src_a = _mm_shufflehi_epi16(_mm_shufflelo_epi16(src, 0xFF), 0xFF);
+        let room = _mm_sub_epi16(full, out_a);
+        let m = _mm_mulhi_epu16(_mm_mullo_epi16(factor, room), spread);
+        let m = _mm_andnot_si128(_mm_cmpeq_epi16(src_a, zero), m);
+        _mm_add_epi16(dst, _mm_srli_epi16(_mm_mullo_epi16(src, m), 8))
+    };
+    let mut at = 0;
+    while at < length {
+        let src = _mm_loadu_si128(source.as_ptr().add(at) as *const __m128i);
+        let dst_ptr = out.as_mut_ptr().add(at) as *mut __m128i;
+        let dst = _mm_loadu_si128(dst_ptr);
+        let low = mix(_mm_unpacklo_epi8(dst, zero), _mm_unpacklo_epi8(src, zero));
+        let high = mix(_mm_unpackhi_epi8(dst, zero), _mm_unpackhi_epi8(src, zero));
+        _mm_storeu_si128(dst_ptr, _mm_packus_epi16(low, high));
+        at += 16;
+    }
+    length
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn reflect_span_avx2(out: &mut [u8], source: &[u8], f: u32) -> usize {
+    use std::arch::x86_64::*;
+    let length = out.len().min(source.len()) / 32 * 32;
+    let zero = _mm256_setzero_si256();
+    let full = _mm256_set1_epi16(255);
+    let factor = _mm256_set1_epi16(f as i16);
+    let spread = _mm256_set1_epi16(257);
+    let mix = |dst: __m256i, src: __m256i| {
+        let out_a = _mm256_shufflehi_epi16(_mm256_shufflelo_epi16(dst, 0xFF), 0xFF);
+        let src_a = _mm256_shufflehi_epi16(_mm256_shufflelo_epi16(src, 0xFF), 0xFF);
+        let room = _mm256_sub_epi16(full, out_a);
+        let m = _mm256_mulhi_epu16(_mm256_mullo_epi16(factor, room), spread);
+        let m = _mm256_andnot_si256(_mm256_cmpeq_epi16(src_a, zero), m);
+        _mm256_add_epi16(dst, _mm256_srli_epi16(_mm256_mullo_epi16(src, m), 8))
+    };
+    let mut at = 0;
+    while at < length {
+        let src = _mm256_loadu_si256(source.as_ptr().add(at) as *const __m256i);
+        let dst_ptr = out.as_mut_ptr().add(at) as *mut __m256i;
+        let dst = _mm256_loadu_si256(dst_ptr);
+        let low = mix(_mm256_unpacklo_epi8(dst, zero), _mm256_unpacklo_epi8(src, zero));
+        let high = mix(_mm256_unpackhi_epi8(dst, zero), _mm256_unpackhi_epi8(src, zero));
+        _mm256_storeu_si256(dst_ptr, _mm256_packus_epi16(low, high));
+        at += 32;
+    }
+    length
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn shade_rect(target: &mut Pixmap, x0: i32, y0: i32, x1: i32, y1: i32, color: Color, from: f32, to: f32) {
     let (target_w, target_h) = (target.width() as i32, target.height() as i32);
@@ -365,30 +591,128 @@ pub fn shade_rect(target: &mut Pixmap, x0: i32, y0: i32, x1: i32, y1: i32, color
     }
     let tint = color.to_color_u8();
     let tint = [tint.red() as u32, tint.green() as u32, tint.blue() as u32];
+    if (from - to).abs() < 1e-4 {
+        let amount = (from.clamp(0.0, 1.0) * 256.0).round() as u16;
+        if amount == 0 {
+            return;
+        }
+        let data = target.data_mut();
+        for row in top..bottom {
+            let start = (row * target_w + left) as usize * 4;
+            let end = (row * target_w + right) as usize * 4;
+            let pixels = &mut data[start..end];
+            let done = shade_span_const_wide(pixels, amount, tint);
+            let amount_u32 = amount as u32;
+            for pixel in pixels[done..].chunks_exact_mut(4) {
+                let alpha = pixel[3] as u32;
+                if alpha == 0 {
+                    continue;
+                }
+                for c in 0..3 {
+                    pixel[c] = ((pixel[c] as u32 * (256 - amount_u32) + ((tint[c] * alpha * 257) >> 16) * amount_u32) >> 8) as u8;
+                }
+            }
+        }
+        return;
+    }
     let span = (x1 - x0).max(1) as f32;
-    let amounts: Vec<[u16; 4]> = (left..right)
-        .map(|column| {
+    SHADE_AMOUNTS.with(|buffer| {
+        let mut amounts = buffer.borrow_mut();
+        amounts.clear();
+        amounts.extend((left..right).map(|column| {
             let t = (column - x0) as f32 / span;
             let amount = ((from + (to - from) * t).clamp(0.0, 1.0) * 256.0).round() as u16;
             [amount, amount, amount, 0]
-        })
-        .collect();
-    let data = target.data_mut();
-    for row in top..bottom {
-        let start = (row * target_w + left) as usize * 4;
-        let end = (row * target_w + right) as usize * 4;
-        let pixels = &mut data[start..end];
-        let done = shade_span_wide(pixels, &amounts, tint);
-        for (pixel, amount) in pixels[done..].chunks_exact_mut(4).zip(&amounts[done / 4..]) {
-            let (alpha, amount) = (pixel[3] as u32, amount[0] as u32);
-            if alpha == 0 || amount == 0 {
-                continue;
-            }
-            for c in 0..3 {
-                pixel[c] = ((pixel[c] as u32 * (256 - amount) + ((tint[c] * alpha * 257) >> 16) * amount) >> 8) as u8;
+        }));
+        let data = target.data_mut();
+        for row in top..bottom {
+            let start = (row * target_w + left) as usize * 4;
+            let end = (row * target_w + right) as usize * 4;
+            let pixels = &mut data[start..end];
+            let done = shade_span_wide(pixels, &amounts, tint);
+            for (pixel, amount) in pixels[done..].chunks_exact_mut(4).zip(&amounts[done / 4..]) {
+                let (alpha, amount) = (pixel[3] as u32, amount[0] as u32);
+                if alpha == 0 || amount == 0 {
+                    continue;
+                }
+                for c in 0..3 {
+                    pixel[c] = ((pixel[c] as u32 * (256 - amount) + ((tint[c] * alpha * 257) >> 16) * amount) >> 8) as u8;
+                }
             }
         }
+    });
+}
+
+#[cfg(target_arch = "x86_64")]
+fn shade_span_const_wide(pixels: &mut [u8], amount: u16, tint: [u32; 3]) -> usize {
+    unsafe {
+        if wide_lanes() {
+            shade_span_const_avx2(pixels, amount, tint)
+        } else {
+            shade_span_const_sse2(pixels, amount, tint)
+        }
     }
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+fn shade_span_const_wide(_: &mut [u8], _: u16, _: [u32; 3]) -> usize {
+    0
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse2")]
+unsafe fn shade_span_const_sse2(pixels: &mut [u8], amount: u16, tint: [u32; 3]) -> usize {
+    use std::arch::x86_64::*;
+    let length = pixels.len() / 16 * 16;
+    let zero = _mm_setzero_si128();
+    let a = amount as i16;
+    let k = (256 - amount) as i16;
+    let amount_v = _mm_set_epi16(0, a, a, a, 0, a, a, a);
+    let keep_v = _mm_set_epi16(256, k, k, k, 256, k, k, k);
+    let spread = _mm_set1_epi16(257);
+    let [r, g, b] = tint.map(|c| c as i16);
+    let tint_v = _mm_set_epi16(0, b, g, r, 0, b, g, r);
+    let shade = |px: __m128i| {
+        let alpha = _mm_shufflehi_epi16(_mm_shufflelo_epi16(px, 0xFF), 0xFF);
+        let ink = _mm_mulhi_epu16(_mm_mullo_epi16(alpha, tint_v), spread);
+        _mm_srli_epi16(_mm_add_epi16(_mm_mullo_epi16(px, keep_v), _mm_mullo_epi16(ink, amount_v)), 8)
+    };
+    let mut at = 0;
+    while at < length {
+        let place = pixels.as_mut_ptr().add(at) as *mut __m128i;
+        let four = _mm_loadu_si128(place);
+        _mm_storeu_si128(place, _mm_packus_epi16(shade(_mm_unpacklo_epi8(four, zero)), shade(_mm_unpackhi_epi8(four, zero))));
+        at += 16;
+    }
+    length
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn shade_span_const_avx2(pixels: &mut [u8], amount: u16, tint: [u32; 3]) -> usize {
+    use std::arch::x86_64::*;
+    let length = pixels.len() / 32 * 32;
+    let zero = _mm256_setzero_si256();
+    let a = amount as i16;
+    let k = (256 - amount) as i16;
+    let amount_v = _mm256_set_epi16(0, a, a, a, 0, a, a, a, 0, a, a, a, 0, a, a, a);
+    let keep_v = _mm256_set_epi16(256, k, k, k, 256, k, k, k, 256, k, k, k, 256, k, k, k);
+    let spread = _mm256_set1_epi16(257);
+    let [r, g, b] = tint.map(|c| c as i16);
+    let tint_v = _mm256_set_epi16(0, b, g, r, 0, b, g, r, 0, b, g, r, 0, b, g, r);
+    let shade = |px: __m256i| {
+        let alpha = _mm256_shufflehi_epi16(_mm256_shufflelo_epi16(px, 0xFF), 0xFF);
+        let ink = _mm256_mulhi_epu16(_mm256_mullo_epi16(alpha, tint_v), spread);
+        _mm256_srli_epi16(_mm256_add_epi16(_mm256_mullo_epi16(px, keep_v), _mm256_mullo_epi16(ink, amount_v)), 8)
+    };
+    let mut at = 0;
+    while at < length {
+        let place = pixels.as_mut_ptr().add(at) as *mut __m256i;
+        let eight = _mm256_loadu_si256(place);
+        _mm256_storeu_si256(place, _mm256_packus_epi16(shade(_mm256_unpacklo_epi8(eight, zero)), shade(_mm256_unpackhi_epi8(eight, zero))));
+        at += 32;
+    }
+    length
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -714,8 +1038,16 @@ fn blend_pixel(out: &mut [u8], pixel: &[u8], o: u32) {
     }
 }
 
+#[derive(Default)]
+struct ScaleScratch {
+    columns: Vec<(usize, usize, u32)>,
+    weights: Vec<[u16; 4]>,
+    row: Vec<u8>,
+    alpha_row: Vec<u8>,
+}
+
 thread_local! {
-    static SCALE_COLUMNS: RefCell<Vec<(usize, usize, u32)>> = const { RefCell::new(Vec::new()) };
+    static SCALE_SCRATCH: RefCell<ScaleScratch> = RefCell::new(ScaleScratch::default());
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -736,17 +1068,27 @@ fn blend_scaled_around(target: &mut Pixmap, source: &Pixmap, x: f32, y: f32, w: 
     if x0 >= x1 || y0 >= y1 {
         return;
     }
+    let span_width = (x1 - x0) as usize;
     let (scale_x, scale_y) = (source_w as f32 / w, source_h as f32 / h);
     let source_data = source.data();
     let row_bytes = source_w as usize * 4;
-    SCALE_COLUMNS.with(|columns| {
-        let mut columns = columns.borrow_mut();
-        columns.clear();
-        columns.extend((x0..x1).map(|column| {
+    SCALE_SCRATCH.with(|scratch| {
+        let mut scratch = scratch.borrow_mut();
+        scratch.columns.clear();
+        scratch.weights.clear();
+        for column in x0..x1 {
             let position = ((column as f32 + 0.5 - x) * scale_x - 0.5).clamp(0.0, (source_w - 1) as f32);
             let left = position as i32;
-            ((left * 4) as usize, ((left + 1).min(source_w - 1) * 4) as usize, ((position - left as f32) * 256.0) as u32)
-        }));
+            let across = ((position - left as f32) * 256.0) as u32;
+            scratch.columns.push(((left * 4) as usize, ((left + 1).min(source_w - 1) * 4) as usize, across));
+            let weight = across as u16;
+            scratch.weights.push([weight, weight, weight, weight]);
+        }
+        let needed = span_width * 4;
+        if scratch.row.len() < needed {
+            scratch.row.resize(needed, 0);
+        }
+        let ScaleScratch { columns, weights, row: sample_row, .. } = &mut *scratch;
         let target_data = target.data_mut();
         for row in y0..y1 {
             let position = ((row as f32 + 0.5 - y) * scale_y - 0.5).clamp(0.0, (source_h - 1) as f32);
@@ -756,30 +1098,141 @@ fn blend_scaled_around(target: &mut Pixmap, source: &Pixmap, x: f32, y: f32, w: 
             let upper = &source_data[top * row_bytes..(top + 1) * row_bytes];
             let lower = &source_data[bottom * row_bytes..(bottom + 1) * row_bytes];
             let out_row = &mut target_data[((row * target_w + x0) * 4) as usize..((row * target_w + x1) * 4) as usize];
-            let skip = match hole {
-                Some((left, top, right, bottom)) if row >= top && row < bottom => ((left - x0).clamp(0, x1 - x0) as usize, (right - x0).clamp(0, x1 - x0) as usize),
-                _ => (0, 0),
+            let spans = match hole {
+                Some((left, top, right, bottom)) if row >= top && row < bottom && left < right => {
+                    let s0 = (left - x0).clamp(0, x1 - x0) as usize;
+                    let s1 = (right - x0).clamp(0, x1 - x0) as usize;
+                    [(0, s0), (s1, span_width)]
+                }
+                _ => [(0, span_width), (span_width, span_width)],
             };
-            for (index, (out, &(left, right, across))) in out_row.chunks_exact_mut(4).zip(columns.iter()).enumerate() {
-                if index >= skip.0 && index < skip.1 {
+            for (start, end) in spans {
+                if start >= end {
                     continue;
                 }
-                if upper[left + 3] == 0 && upper[right + 3] == 0 && lower[left + 3] == 0 && lower[right + 3] == 0 {
-                    continue;
-                }
-                let word = |row: &[u8], at: usize| u32::from_le_bytes([row[at], row[at + 1], row[at + 2], row[at + 3]]);
-                let mix = |a: u32, b: u32, t: u32| {
-                    let (a_rb, a_ga, b_rb, b_ga) = (a & 0x00ff_00ff, (a >> 8) & 0x00ff_00ff, b & 0x00ff_00ff, (b >> 8) & 0x00ff_00ff);
-                    let rb = ((a_rb * (256 - t) + b_rb * t) >> 8) & 0x00ff_00ff;
-                    let ga = ((a_ga * (256 - t) + b_ga * t) >> 8) & 0x00ff_00ff;
-                    rb | (ga << 8)
-                };
-                let top = mix(word(upper, left), word(upper, right), across);
-                let bottom = mix(word(lower, left), word(lower, right), across);
-                blend_pixel(out, &mix(top, bottom, down).to_le_bytes(), o);
+                let count = end - start;
+                let bytes = count * 4;
+                sample_scaled_span(&mut sample_row[..bytes], upper, lower, &columns[start..end], &weights[start..end], down);
+                blend_span(&mut out_row[start * 4..end * 4], &sample_row[..bytes], o);
             }
         }
     });
+}
+
+fn sample_scaled_span(out: &mut [u8], upper: &[u8], lower: &[u8], columns: &[(usize, usize, u32)], weights: &[[u16; 4]], down: u32) {
+    let done = sample_scaled_span_wide(out, upper, lower, columns, weights, down);
+    let mix = |a: u32, b: u32, t: u32| {
+        let (a_rb, a_ga, b_rb, b_ga) = (a & 0x00ff_00ff, (a >> 8) & 0x00ff_00ff, b & 0x00ff_00ff, (b >> 8) & 0x00ff_00ff);
+        let rb = ((a_rb * (256 - t) + b_rb * t) >> 8) & 0x00ff_00ff;
+        let ga = ((a_ga * (256 - t) + b_ga * t) >> 8) & 0x00ff_00ff;
+        rb | (ga << 8)
+    };
+    for (pixel, &(left, right, across)) in out[done * 4..].chunks_exact_mut(4).zip(&columns[done..]) {
+        let u0 = u32::from_le_bytes([upper[left], upper[left + 1], upper[left + 2], upper[left + 3]]);
+        let u1 = u32::from_le_bytes([upper[right], upper[right + 1], upper[right + 2], upper[right + 3]]);
+        let d0 = u32::from_le_bytes([lower[left], lower[left + 1], lower[left + 2], lower[left + 3]]);
+        let d1 = u32::from_le_bytes([lower[right], lower[right + 1], lower[right + 2], lower[right + 3]]);
+        let top = mix(u0, u1, across);
+        let bottom = mix(d0, d1, across);
+        pixel.copy_from_slice(&mix(top, bottom, down).to_le_bytes());
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+fn sample_scaled_span_wide(out: &mut [u8], upper: &[u8], lower: &[u8], columns: &[(usize, usize, u32)], weights: &[[u16; 4]], down: u32) -> usize {
+    unsafe {
+        if wide_lanes() {
+            sample_scaled_span_avx2(out, upper, lower, columns, weights, down)
+        } else {
+            sample_scaled_span_sse2(out, upper, lower, columns, weights, down)
+        }
+    }
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+fn sample_scaled_span_wide(_: &mut [u8], _: &[u8], _: &[u8], _: &[(usize, usize, u32)], _: &[[u16; 4]], _: u32) -> usize {
+    0
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse2")]
+unsafe fn sample_scaled_span_sse2(out: &mut [u8], upper: &[u8], lower: &[u8], columns: &[(usize, usize, u32)], weights: &[[u16; 4]], down: u32) -> usize {
+    use std::arch::x86_64::*;
+    let count = (out.len() / 4).min(columns.len()).min(weights.len()) / 4 * 4;
+    let zero = _mm_setzero_si128();
+    let whole = _mm_set1_epi16(256);
+    let down_v = _mm_set1_epi16(down as i16);
+    let inv_down_v = _mm_set1_epi16((256 - down) as i16);
+    let up_ptr = upper.as_ptr();
+    let lo_ptr = lower.as_ptr();
+    let read_u32 = |base: *const u8, offset: usize| (base.add(offset) as *const i32).read_unaligned();
+    let lerp = |a: __m128i, b: __m128i, t: __m128i, inv_t: __m128i| {
+        _mm_srli_epi16(_mm_add_epi16(_mm_mullo_epi16(a, inv_t), _mm_mullo_epi16(b, t)), 8)
+    };
+    let mut index = 0;
+    while index < count {
+        let (l0, r0, _) = *columns.get_unchecked(index);
+        let (l1, r1, _) = *columns.get_unchecked(index + 1);
+        let (l2, r2, _) = *columns.get_unchecked(index + 2);
+        let (l3, r3, _) = *columns.get_unchecked(index + 3);
+        let u0 = _mm_set_epi32(read_u32(up_ptr, l3), read_u32(up_ptr, l2), read_u32(up_ptr, l1), read_u32(up_ptr, l0));
+        let u1 = _mm_set_epi32(read_u32(up_ptr, r3), read_u32(up_ptr, r2), read_u32(up_ptr, r1), read_u32(up_ptr, r0));
+        let d0 = _mm_set_epi32(read_u32(lo_ptr, l3), read_u32(lo_ptr, l2), read_u32(lo_ptr, l1), read_u32(lo_ptr, l0));
+        let d1 = _mm_set_epi32(read_u32(lo_ptr, r3), read_u32(lo_ptr, r2), read_u32(lo_ptr, r1), read_u32(lo_ptr, r0));
+        let w_lo = _mm_loadu_si128(weights.as_ptr().add(index) as *const __m128i);
+        let w_hi = _mm_loadu_si128(weights.as_ptr().add(index + 2) as *const __m128i);
+        let inv_lo = _mm_sub_epi16(whole, w_lo);
+        let inv_hi = _mm_sub_epi16(whole, w_hi);
+        let top_lo = lerp(_mm_unpacklo_epi8(u0, zero), _mm_unpacklo_epi8(u1, zero), w_lo, inv_lo);
+        let top_hi = lerp(_mm_unpackhi_epi8(u0, zero), _mm_unpackhi_epi8(u1, zero), w_hi, inv_hi);
+        let bot_lo = lerp(_mm_unpacklo_epi8(d0, zero), _mm_unpacklo_epi8(d1, zero), w_lo, inv_lo);
+        let bot_hi = lerp(_mm_unpackhi_epi8(d0, zero), _mm_unpackhi_epi8(d1, zero), w_hi, inv_hi);
+        let res_lo = lerp(top_lo, bot_lo, down_v, inv_down_v);
+        let res_hi = lerp(top_hi, bot_hi, down_v, inv_down_v);
+        _mm_storeu_si128(out.as_mut_ptr().add(index * 4) as *mut __m128i, _mm_packus_epi16(res_lo, res_hi));
+        index += 4;
+    }
+    count
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn sample_scaled_span_avx2(out: &mut [u8], upper: &[u8], lower: &[u8], columns: &[(usize, usize, u32)], weights: &[[u16; 4]], down: u32) -> usize {
+    use std::arch::x86_64::*;
+    let count = (out.len() / 4).min(columns.len()).min(weights.len()) / 8 * 8;
+    let whole = _mm256_set1_epi16(256);
+    let down_v = _mm256_set1_epi16(down as i16);
+    let inv_down_v = _mm256_set1_epi16((256 - down) as i16);
+    let up_ptr = upper.as_ptr();
+    let lo_ptr = lower.as_ptr();
+    let read_u32 = |base: *const u8, offset: usize| (base.add(offset) as *const i32).read_unaligned();
+    let lerp = |a: __m256i, b: __m256i, t: __m256i, inv_t: __m256i| {
+        _mm256_srli_epi16(_mm256_add_epi16(_mm256_mullo_epi16(a, inv_t), _mm256_mullo_epi16(b, t)), 8)
+    };
+    let mut index = 0;
+    while index < count {
+        let load4 = |base: *const u8, start: usize, pick_right: bool| {
+            let p0 = if pick_right { columns.get_unchecked(start).1 } else { columns.get_unchecked(start).0 };
+            let p1 = if pick_right { columns.get_unchecked(start + 1).1 } else { columns.get_unchecked(start + 1).0 };
+            let p2 = if pick_right { columns.get_unchecked(start + 2).1 } else { columns.get_unchecked(start + 2).0 };
+            let p3 = if pick_right { columns.get_unchecked(start + 3).1 } else { columns.get_unchecked(start + 3).0 };
+            _mm256_cvtepu8_epi16(_mm_set_epi32(read_u32(base, p3), read_u32(base, p2), read_u32(base, p1), read_u32(base, p0)))
+        };
+        let w0 = _mm256_loadu_si256(weights.as_ptr().add(index) as *const __m256i);
+        let w1 = _mm256_loadu_si256(weights.as_ptr().add(index + 4) as *const __m256i);
+        let inv0 = _mm256_sub_epi16(whole, w0);
+        let inv1 = _mm256_sub_epi16(whole, w1);
+        let top0 = lerp(load4(up_ptr, index, false), load4(up_ptr, index, true), w0, inv0);
+        let bot0 = lerp(load4(lo_ptr, index, false), load4(lo_ptr, index, true), w0, inv0);
+        let res0 = lerp(top0, bot0, down_v, inv_down_v);
+        let top1 = lerp(load4(up_ptr, index + 4, false), load4(up_ptr, index + 4, true), w1, inv1);
+        let bot1 = lerp(load4(lo_ptr, index + 4, false), load4(lo_ptr, index + 4, true), w1, inv1);
+        let res1 = lerp(top1, bot1, down_v, inv_down_v);
+        let packed = _mm256_permute4x64_epi64(_mm256_packus_epi16(res0, res1), 0b11_01_10_00);
+        _mm256_storeu_si256(out.as_mut_ptr().add(index * 4) as *mut __m256i, packed);
+        index += 8;
+    }
+    count
 }
 
 pub fn fade(target: &mut Pixmap, opacity: f32) {
@@ -808,8 +1261,201 @@ const BLUR_DOWNSCALE: f32 = 4.0;
 
 const SHADOW_CACHE_LIMIT: usize = 6;
 type ShadowKey = (u32, u32, u32, u32);
+
+struct ShadowMask {
+    width: u32,
+    height: u32,
+    alpha: Vec<u8>,
+}
+
 thread_local! {
-    static SHADOWS: RefCell<Vec<(ShadowKey, Pixmap)>> = const { RefCell::new(Vec::new()) };
+    static SHADOWS: RefCell<Vec<(ShadowKey, ShadowMask)>> = const { RefCell::new(Vec::new()) };
+}
+
+pub fn forget_shadows() {
+    SHADOWS.with(|cache| cache.borrow_mut().clear());
+}
+
+fn build_shadow_mask(key: ShadowKey) -> Option<ShadowMask> {
+    let pad = key.3 as f32 * 1.5;
+    let full_w = ((key.0 as f32 + 2.0 * pad).ceil() as u32).max(1);
+    let full_h = ((key.1 as f32 + 2.0 * pad).ceil() as u32).max(1);
+    let d = BLUR_DOWNSCALE;
+    let small_w = (((key.0 as f32 + 2.0 * pad) / d).ceil() as u32).max(1);
+    let small_h = (((key.1 as f32 + 2.0 * pad) / d).ceil() as u32).max(1);
+    let mut small = Pixmap::new(small_w, small_h)?;
+    fill_rounded_rect(&mut small, pad / d, pad / d, key.0 as f32 / d, key.1 as f32 / d, key.2 as f32 / d, rgba(0, 0, 0, 1.0));
+    let mut small_alpha: Vec<u8> = small.data().chunks_exact(4).map(|pixel| pixel[3]).collect();
+    box_blur_alpha(&mut small_alpha, small_w as usize, small_h as usize, (key.3 as f32 / d / 2.0).round().max(1.0) as usize, 3);
+    let (sw, sh) = (small_w as usize, small_h as usize);
+    let (fw, fh) = (full_w as usize, full_h as usize);
+    let mut alpha = vec![0u8; fw * fh];
+    let inv_d = 1.0 / d;
+    let mut cols = Vec::with_capacity(fw);
+    for col in 0..fw {
+        let position = ((col as f32 + 0.5) * inv_d - 0.5).clamp(0.0, (sw - 1) as f32);
+        let left = position as usize;
+        let right = (left + 1).min(sw - 1);
+        let across = ((position - left as f32) * 256.0) as u32;
+        cols.push((left, right, across));
+    }
+    for row in 0..fh {
+        let position = ((row as f32 + 0.5) * inv_d - 0.5).clamp(0.0, (sh - 1) as f32);
+        let top = position as usize;
+        let bottom = (top + 1).min(sh - 1);
+        let down = ((position - top as f32) * 256.0) as u32;
+        let upper = &small_alpha[top * sw..(top + 1) * sw];
+        let lower = &small_alpha[bottom * sw..(bottom + 1) * sw];
+        let out_row = &mut alpha[row * fw..(row + 1) * fw];
+        for (out, &(left, right, across)) in out_row.iter_mut().zip(&cols) {
+            let t = (upper[left] as u32 * (256 - across) + upper[right] as u32 * across) >> 8;
+            let b = (lower[left] as u32 * (256 - across) + lower[right] as u32 * across) >> 8;
+            *out = ((t * (256 - down) + b * down) >> 8) as u8;
+        }
+    }
+    Some(ShadowMask { width: full_w, height: full_h, alpha })
+}
+
+fn blend_shadow_around(target: &mut Pixmap, mask: &ShadowMask, x: i32, y: i32, opacity: f32, hole: Option<(i32, i32, i32, i32)>) {
+    let o = (opacity.clamp(0.0, 1.0) * 256.0).round() as u32;
+    if o == 0 {
+        return;
+    }
+    let (target_w, target_h) = (target.width() as i32, target.height() as i32);
+    let (source_w, source_h) = (mask.width as i32, mask.height as i32);
+    let (mut x0, mut y0) = (x.max(0), y.max(0));
+    let (mut x1, mut y1) = ((x + source_w).min(target_w), (y + source_h).min(target_h));
+    if let Some(clip) = active_clip(target) {
+        x0 = x0.max(clip.x0);
+        y0 = y0.max(clip.y0);
+        x1 = x1.min(clip.x1);
+        y1 = y1.min(clip.y1);
+    }
+    if x0 >= x1 || y0 >= y1 {
+        return;
+    }
+    let target_data = target.data_mut();
+    for row in y0..y1 {
+        let spans = match hole {
+            Some((left, top, right, bottom)) if row >= top && row < bottom && left < right => [(x0, left.clamp(x0, x1)), (right.clamp(x0, x1), x1)],
+            _ => [(x0, x1), (x1, x1)],
+        };
+        for (start, end) in spans {
+            if start >= end {
+                continue;
+            }
+            let count = (end - start) as usize;
+            let from = ((row - y) * source_w + (start - x)) as usize;
+            let to = ((row * target_w + start) * 4) as usize;
+            blend_shadow_span(&mut target_data[to..to + count * 4], &mask.alpha[from..from + count], o);
+        }
+    }
+}
+
+fn blend_shadow_span(target: &mut [u8], alphas: &[u8], o: u32) {
+    let done = blend_shadow_span_wide(target, alphas, o);
+    for (out, &alpha) in target[done * 4..].chunks_exact_mut(4).zip(&alphas[done..]) {
+        if alpha == 0 {
+            continue;
+        }
+        let sa = (alpha as u32 * o) >> 8;
+        let keep = 255 - sa;
+        out[0] = (((out[0] as u32 * keep + 128) * 257) >> 16) as u8;
+        out[1] = (((out[1] as u32 * keep + 128) * 257) >> 16) as u8;
+        out[2] = (((out[2] as u32 * keep + 128) * 257) >> 16) as u8;
+        out[3] = (sa + (((out[3] as u32 * keep + 128) * 257) >> 16)).min(255) as u8;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+fn blend_shadow_span_wide(target: &mut [u8], alphas: &[u8], o: u32) -> usize {
+    unsafe {
+        if wide_lanes() {
+            blend_shadow_span_avx2(target, alphas, o)
+        } else {
+            blend_shadow_span_sse2(target, alphas, o)
+        }
+    }
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+fn blend_shadow_span_wide(_: &mut [u8], _: &[u8], _: u32) -> usize {
+    0
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse2")]
+unsafe fn blend_shadow_span_sse2(target: &mut [u8], alphas: &[u8], o: u32) -> usize {
+    use std::arch::x86_64::*;
+    let count = (target.len() / 4).min(alphas.len()) / 4 * 4;
+    let zero = _mm_setzero_si128();
+    let opacity = _mm_set1_epi16(o as i16);
+    let full = _mm_set1_epi16(255);
+    let rounding = _mm_set1_epi16(128);
+    let spread = _mm_set1_epi16(257);
+    let alpha_mask = _mm_set_epi16(-1, 0, 0, 0, -1, 0, 0, 0);
+    let mix = |under: __m128i, sa: __m128i| {
+        let keep = _mm_sub_epi16(full, sa);
+        let over = _mm_and_si128(sa, alpha_mask);
+        _mm_add_epi16(over, _mm_mulhi_epu16(_mm_add_epi16(_mm_mullo_epi16(under, keep), rounding), spread))
+    };
+    let mut index = 0;
+    while index < count {
+        let word = (alphas.as_ptr().add(index) as *const u32).read_unaligned();
+        if word != 0 {
+            let raw = _mm_cvtsi32_si128(word as i32);
+            let a16 = _mm_unpacklo_epi8(raw, zero);
+            let sa = _mm_srli_epi16(_mm_mullo_epi16(a16, opacity), 8);
+            let dup = _mm_unpacklo_epi16(sa, sa);
+            let sa_lo = _mm_unpacklo_epi32(dup, dup);
+            let sa_hi = _mm_unpackhi_epi32(dup, dup);
+            let out = target.as_mut_ptr().add(index * 4) as *mut __m128i;
+            let under = _mm_loadu_si128(out);
+            let low = mix(_mm_unpacklo_epi8(under, zero), sa_lo);
+            let high = mix(_mm_unpackhi_epi8(under, zero), sa_hi);
+            _mm_storeu_si128(out, _mm_packus_epi16(low, high));
+        }
+        index += 4;
+    }
+    count
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn blend_shadow_span_avx2(target: &mut [u8], alphas: &[u8], o: u32) -> usize {
+    use std::arch::x86_64::*;
+    let count = (target.len() / 4).min(alphas.len()) / 8 * 8;
+    let zero128 = _mm_setzero_si128();
+    let opacity128 = _mm_set1_epi16(o as i16);
+    let full = _mm256_set1_epi16(255);
+    let rounding = _mm256_set1_epi16(128);
+    let spread = _mm256_set1_epi16(257);
+    let alpha_mask = _mm256_set_epi16(-1, 0, 0, 0, -1, 0, 0, 0, -1, 0, 0, 0, -1, 0, 0, 0);
+    let mix = |under: __m256i, sa: __m256i| {
+        let keep = _mm256_sub_epi16(full, sa);
+        let over = _mm256_and_si256(sa, alpha_mask);
+        _mm256_add_epi16(over, _mm256_mulhi_epu16(_mm256_add_epi16(_mm256_mullo_epi16(under, keep), rounding), spread))
+    };
+    let mut index = 0;
+    while index < count {
+        let word = (alphas.as_ptr().add(index) as *const u64).read_unaligned();
+        if word != 0 {
+            let raw = _mm_cvtsi64_si128(word as i64);
+            let a16 = _mm_unpacklo_epi8(raw, zero128);
+            let sa = _mm_srli_epi16(_mm_mullo_epi16(a16, opacity128), 8);
+            let dup0 = _mm_unpacklo_epi16(sa, sa);
+            let dup1 = _mm_unpackhi_epi16(sa, sa);
+            let sa0 = _mm256_set_m128i(_mm_unpackhi_epi32(dup0, dup0), _mm_unpacklo_epi32(dup0, dup0));
+            let sa1 = _mm256_set_m128i(_mm_unpackhi_epi32(dup1, dup1), _mm_unpacklo_epi32(dup1, dup1));
+            let out = target.as_mut_ptr().add(index * 4);
+            let first = mix(_mm256_cvtepu8_epi16(_mm_loadu_si128(out as *const __m128i)), sa0);
+            let second = mix(_mm256_cvtepu8_epi16(_mm_loadu_si128(out.add(16) as *const __m128i)), sa1);
+            let packed = _mm256_permute4x64_epi64(_mm256_packus_epi16(first, second), 0b11_01_10_00);
+            _mm256_storeu_si256(out as *mut __m256i, packed);
+        }
+        index += 8;
+    }
+    count
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -821,9 +1467,7 @@ pub fn draw_soft_shadow(target: &mut Pixmap, x: f32, y: f32, w: f32, h: f32, rad
         let index = match cache.iter().position(|(k, _)| *k == key) {
             Some(index) => index,
             None => {
-                let (full_w, full_h) = ((key.0 as f32 + 2.0 * pad).ceil() as u32, (key.1 as f32 + 2.0 * pad).ceil() as u32);
-                let Some(mut shadow) = Pixmap::new(full_w.max(1), full_h.max(1)) else { return };
-                draw_soft_shadow_direct(&mut shadow, pad, pad, key.0 as f32, key.1 as f32, key.2 as f32, key.3 as f32, 1.0);
+                let Some(shadow) = build_shadow_mask(key) else { return };
                 if cache.len() >= SHADOW_CACHE_LIMIT {
                     cache.remove(0);
                 }
@@ -833,7 +1477,7 @@ pub fn draw_soft_shadow(target: &mut Pixmap, x: f32, y: f32, w: f32, h: f32, rad
         };
         let inset = key.2.max(1) as f32;
         let hole = ((x + inset).ceil() as i32, (y + inset).ceil() as i32, (x + w - inset).floor() as i32, (y + h - inset).floor() as i32);
-        blend_pixmap_around(target, &cache[index].1, (x - pad).round() as i32, (y - pad).round() as i32, alpha, Some(hole));
+        blend_shadow_around(target, &cache[index].1, (x - pad).round() as i32, (y - pad).round() as i32, alpha, Some(hole));
     });
 }
 
@@ -871,9 +1515,10 @@ pub fn fade_bottom(pixmap: &mut Pixmap, clear_from: usize, fade_h: f32) {
         cleared.fill(0);
     }
     for (row, pixels) in data.chunks_exact_mut(row_bytes).enumerate().skip(fade_from).take(clear_from.saturating_sub(fade_from)) {
-        let keep = (255.0 * (clear_from - row) as f32 / fade_h).min(255.0) as u16;
-        for byte in pixels.iter_mut() {
-            *byte = ((*byte as u16 * keep + 127) / 255) as u8;
+        let keep = ((clear_from - row) as f32 / fade_h * 256.0).round().clamp(0.0, 256.0) as u32;
+        let done = scale_bytes_wide(pixels, keep, 0);
+        for byte in &mut pixels[done..] {
+            *byte = ((*byte as u32 * keep) >> 8) as u8;
         }
     }
 }
@@ -883,14 +1528,16 @@ pub fn draw_soft_shadow_scaled(target: &mut Pixmap, x: f32, y: f32, w: f32, full
     let key = (full_w.round() as u32, full_w.round() as u32, full_radius.round() as u32, full_blur.round() as u32);
     let pad = key.3 as f32 * 1.5;
     let ratio = w / key.0.max(1) as f32;
+    let o = (alpha.clamp(0.0, 1.0) * 256.0).round() as u32;
+    if o == 0 {
+        return;
+    }
     SHADOWS.with(|cache| {
         let mut cache = cache.borrow_mut();
         let index = match cache.iter().position(|(k, _)| *k == key) {
             Some(index) => index,
             None => {
-                let full = (key.0 as f32 + 2.0 * pad).ceil() as u32;
-                let Some(mut shadow) = Pixmap::new(full.max(1), full.max(1)) else { return };
-                draw_soft_shadow_direct(&mut shadow, pad, pad, key.0 as f32, key.1 as f32, key.2 as f32, key.3 as f32, 1.0);
+                let Some(shadow) = build_shadow_mask(key) else { return };
                 if cache.len() >= SHADOW_CACHE_LIMIT {
                     cache.remove(0);
                 }
@@ -898,9 +1545,67 @@ pub fn draw_soft_shadow_scaled(target: &mut Pixmap, x: f32, y: f32, w: f32, full
                 cache.len() - 1
             }
         };
-        let side = cache[index].1.width() as f32 * ratio;
-        let hole = Some((hole.0.ceil() as i32, hole.1.ceil() as i32, hole.2.floor() as i32, hole.3.floor() as i32));
-        blend_scaled_around(target, &cache[index].1, x - pad * ratio, y - pad * ratio, side, side, alpha, (f32::MIN, f32::MAX), hole);
+        let mask = &cache[index].1;
+        let side = mask.width as f32 * ratio;
+        if side < 1.0 {
+            return;
+        }
+        let (dx, dy) = (x - pad * ratio, y - pad * ratio);
+        let (target_w, target_h) = (target.width() as i32, target.height() as i32);
+        let (source_w, source_h) = (mask.width as i32, mask.height as i32);
+        let (x0, y0) = ((dx.round() as i32).max(0), (dy.round() as i32).max(0));
+        let (x1, y1) = (((dx + side).round() as i32).min(target_w), ((dy + side).round() as i32).min(target_h));
+        if x0 >= x1 || y0 >= y1 {
+            return;
+        }
+        let span_width = (x1 - x0) as usize;
+        let hole = (hole.0.ceil() as i32, hole.1.ceil() as i32, hole.2.floor() as i32, hole.3.floor() as i32);
+        let (scale_x, scale_y) = (source_w as f32 / side, source_h as f32 / side);
+        let sw = source_w as usize;
+        SCALE_SCRATCH.with(|scratch| {
+            let mut scratch = scratch.borrow_mut();
+            scratch.columns.clear();
+            for column in x0..x1 {
+                let position = ((column as f32 + 0.5 - dx) * scale_x - 0.5).clamp(0.0, (source_w - 1) as f32);
+                let left = position as usize;
+                let right = (left + 1).min(sw - 1);
+                let across = ((position - left as f32) * 256.0) as u32;
+                scratch.columns.push((left, right, across));
+            }
+            if scratch.alpha_row.len() < span_width {
+                scratch.alpha_row.resize(span_width, 0);
+            }
+            let ScaleScratch { columns, alpha_row, .. } = &mut *scratch;
+            let target_data = target.data_mut();
+            for row in y0..y1 {
+                let position = ((row as f32 + 0.5 - dy) * scale_y - 0.5).clamp(0.0, (source_h - 1) as f32);
+                let top = position as usize;
+                let bottom = (top + 1).min(source_h as usize - 1);
+                let down = ((position - top as f32) * 256.0) as u32;
+                let upper = &mask.alpha[top * sw..(top + 1) * sw];
+                let lower = &mask.alpha[bottom * sw..(bottom + 1) * sw];
+                let out_row = &mut target_data[((row * target_w + x0) * 4) as usize..((row * target_w + x1) * 4) as usize];
+                let spans = if row >= hole.1 && row < hole.3 && hole.0 < hole.2 {
+                    let s0 = (hole.0 - x0).clamp(0, x1 - x0) as usize;
+                    let s1 = (hole.2 - x0).clamp(0, x1 - x0) as usize;
+                    [(0, s0), (s1, span_width)]
+                } else {
+                    [(0, span_width), (span_width, span_width)]
+                };
+                for (start, end) in spans {
+                    if start >= end {
+                        continue;
+                    }
+                    let count = end - start;
+                    for (out_a, &(left, right, across)) in alpha_row[..count].iter_mut().zip(&columns[start..end]) {
+                        let t = (upper[left] as u32 * (256 - across) + upper[right] as u32 * across) >> 8;
+                        let b = (lower[left] as u32 * (256 - across) + lower[right] as u32 * across) >> 8;
+                        *out_a = ((t * (256 - down) + b * down) >> 8) as u8;
+                    }
+                    blend_shadow_span(&mut out_row[start * 4..end * 4], &alpha_row[..count], o);
+                }
+            }
+        });
     });
 }
 
@@ -926,9 +1631,10 @@ pub fn draw_reflection(target: &mut Pixmap, image: &Pixmap, x: f32, y: f32, w: f
     let row_bytes = layer_w as usize * 4;
     for (row, pixels) in layer.data_mut().chunks_exact_mut(row_bytes).enumerate() {
         let t = (row as f32 + 0.5) / layer_h as f32;
-        let alpha = strength * (1.0 - t).powi(2);
-        for byte in pixels {
-            *byte = (*byte as f32 * alpha) as u8;
+        let keep = (strength.clamp(0.0, 1.0) * (1.0 - t).powi(2) * 256.0).round() as u32;
+        let done = scale_bytes_wide(pixels, keep, 0);
+        for byte in &mut pixels[done..] {
+            *byte = ((*byte as u32 * keep) >> 8) as u8;
         }
     }
     blend_pixmap(target, &layer, x.round() as i32, y.round() as i32, 1.0);
@@ -1241,5 +1947,134 @@ mod tests {
         next_frame();
         next_frame();
         KEPT.with(|kept| assert!(kept.borrow().pictures.is_empty()));
+    }
+
+    #[test]
+    fn wide_shadow_matches_pixel_shadow() {
+        let mut random = random_source(0xABCD_1234_5678_9EF0);
+        let count = 131;
+        let under = random_pixels(&mut random, count);
+        let alphas: Vec<u8> = (0..count).map(|i| if i % 11 == 0 { 0 } else { (random() % 256) as u8 }).collect();
+        for o in [0u32, 1, 64, 128, 200, 255, 256] {
+            let mut expected = under.clone();
+            for (out, &alpha) in expected.chunks_exact_mut(4).zip(&alphas) {
+                if alpha == 0 {
+                    continue;
+                }
+                let sa = (alpha as u32 * o) >> 8;
+                let keep = 255 - sa;
+                out[0] = (((out[0] as u32 * keep + 128) * 257) >> 16) as u8;
+                out[1] = (((out[1] as u32 * keep + 128) * 257) >> 16) as u8;
+                out[2] = (((out[2] as u32 * keep + 128) * 257) >> 16) as u8;
+                out[3] = (sa + (((out[3] as u32 * keep + 128) * 257) >> 16)).min(255) as u8;
+            }
+            let mut got = under.clone();
+            blend_shadow_span(&mut got, &alphas, o);
+            assert_eq!(got, expected, "shadow opacity {o}");
+            #[cfg(target_arch = "x86_64")]
+            {
+                let mut narrow = under.clone();
+                let done = unsafe { blend_shadow_span_sse2(&mut narrow, &alphas, o) };
+                assert_eq!(narrow[..done * 4], expected[..done * 4], "shadow SSE2 {o}");
+                if std::arch::is_x86_feature_detected!("avx2") {
+                    let mut wide = under.clone();
+                    let done = unsafe { blend_shadow_span_avx2(&mut wide, &alphas, o) };
+                    assert_eq!(wide[..done * 4], expected[..done * 4], "shadow AVX2 {o}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn wide_reflect_matches_pixel_reflect() {
+        let mut random = random_source(0x1357_2468_9ACE_BDF0);
+        let count = 97;
+        let src = random_pixels(&mut random, count);
+        let dst = random_pixels(&mut random, count);
+        for f in [1u32, 37, 128, 255, 256] {
+            let mut expected = dst.clone();
+            for (out, pixel) in expected.chunks_exact_mut(4).zip(src.chunks_exact(4)) {
+                let room = 255 - out[3] as u32;
+                if pixel[3] == 0 || room == 0 {
+                    continue;
+                }
+                let m = (f * room * 257) >> 16;
+                for c in 0..4 {
+                    out[c] = (out[c] as u32 + ((pixel[c] as u32 * m) >> 8)).min(255) as u8;
+                }
+            }
+            #[cfg(target_arch = "x86_64")]
+            {
+                let mut narrow = dst.clone();
+                let done = unsafe { reflect_span_sse2(&mut narrow, &src, f) };
+                assert_eq!(narrow[..done], expected[..done], "reflect SSE2 {f}");
+                if std::arch::is_x86_feature_detected!("avx2") {
+                    let mut wide = dst.clone();
+                    let done = unsafe { reflect_span_avx2(&mut wide, &src, f) };
+                    assert_eq!(wide[..done], expected[..done], "reflect AVX2 {f}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn wide_scaled_sample_matches_scalar() {
+        let mut random = random_source(0xCAFE_BABE_1234_5678);
+        let src_w = 41usize;
+        let upper = random_pixels(&mut random, src_w);
+        let lower = random_pixels(&mut random, src_w);
+        let out_w = 67usize;
+        let mut cols = Vec::with_capacity(out_w);
+        let mut weights = Vec::with_capacity(out_w);
+        for i in 0..out_w {
+            let pos = (i as f32 * (src_w as f32 / out_w as f32)).clamp(0.0, (src_w - 1) as f32);
+            let left = pos as usize;
+            let right = (left + 1).min(src_w - 1);
+            let across = ((pos - left as f32) * 256.0) as u32;
+            cols.push((left * 4, right * 4, across));
+            let w = across as u16;
+            weights.push([w, w, w, w]);
+        }
+        let mix = |a: u32, b: u32, t: u32| {
+            let (a_rb, a_ga, b_rb, b_ga) = (a & 0x00ff_00ff, (a >> 8) & 0x00ff_00ff, b & 0x00ff_00ff, (b >> 8) & 0x00ff_00ff);
+            let rb = ((a_rb * (256 - t) + b_rb * t) >> 8) & 0x00ff_00ff;
+            let ga = ((a_ga * (256 - t) + b_ga * t) >> 8) & 0x00ff_00ff;
+            rb | (ga << 8)
+        };
+        for down in [0u32, 63, 128, 255] {
+            let mut expected = vec![0u8; out_w * 4];
+            for (pixel, &(left, right, across)) in expected.chunks_exact_mut(4).zip(&cols) {
+                let u0 = u32::from_le_bytes([upper[left], upper[left + 1], upper[left + 2], upper[left + 3]]);
+                let u1 = u32::from_le_bytes([upper[right], upper[right + 1], upper[right + 2], upper[right + 3]]);
+                let d0 = u32::from_le_bytes([lower[left], lower[left + 1], lower[left + 2], lower[left + 3]]);
+                let d1 = u32::from_le_bytes([lower[right], lower[right + 1], lower[right + 2], lower[right + 3]]);
+                pixel.copy_from_slice(&mix(mix(u0, u1, across), mix(d0, d1, across), down).to_le_bytes());
+            }
+            let mut got = vec![0u8; out_w * 4];
+            sample_scaled_span(&mut got, &upper, &lower, &cols, &weights, down);
+            assert_eq!(got, expected, "scaled sample {down}");
+            #[cfg(target_arch = "x86_64")]
+            {
+                let mut narrow = vec![0u8; out_w * 4];
+                let done = unsafe { sample_scaled_span_sse2(&mut narrow, &upper, &lower, &cols, &weights, down) };
+                assert_eq!(narrow[..done * 4], expected[..done * 4], "scaled SSE2 {down}");
+                if std::arch::is_x86_feature_detected!("avx2") {
+                    let mut wide = vec![0u8; out_w * 4];
+                    let done = unsafe { sample_scaled_span_avx2(&mut wide, &upper, &lower, &cols, &weights, down) };
+                    assert_eq!(wide[..done * 4], expected[..done * 4], "scaled AVX2 {down}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn box_blur_reciprocal_matches_division() {
+        for radius in [1usize, 2, 5, 12, 24] {
+            let window = (2 * radius + 1) as u64;
+            let reciprocal = ((1u64 << 32) + window - 1) / window;
+            for sum in 0..=(255 * window) {
+                assert_eq!((sum * reciprocal) >> 32, sum / window);
+            }
+        }
     }
 }

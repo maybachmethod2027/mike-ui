@@ -46,7 +46,21 @@ Modules of the app that touch the world (network, tray, updates, a database) are
 | `MIKE_SECTION` | A sidebar section. |
 | `MIKE_STILL=1` | No input, no motion. |
 | `MIKE_SHOT=file.png` | Draw the state, write the picture, exit. Implies still. |
-| `MIKE_BENCH=file` | Reserved for a drawing benchmark. |
+| `MIKE_BENCH=file` | Time `draw` and `compose` over 30 rounds without showing a window, append one summary line to `file`, and exit. |
+
+### Benchmarking
+
+```powershell
+foreach ($s in "home","settings","menu","toasts") {
+    $env:MIKE_STATE = $s
+    $env:MIKE_SIZE = "1180,780"
+    $env:MIKE_BENCH = "$env:TEMP\mike_bench.txt"
+    cargo run --release --example gallery
+}
+Get-Content "$env:TEMP\mike_bench.txt"
+```
+
+Measured on Ryzen 5 7600X at 1180x780 (gallery release): `home` draw 1.26 ms (med 1.19), `settings` 1.80 ms, `menu` 1.37 ms, `toasts` 1.59 ms, compose 0.10 ms. Set `$env:BSC_SSE2='1'` to measure the SSE2 path on an AVX2 machine.
 
 An app reads its own extra variables with `harness::variable("NAME")`, `harness::number`, `harness::flag` and `harness::pair`.
 The script passes them with `-Set "NAME=value,OTHER=value"`.

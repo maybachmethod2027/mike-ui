@@ -205,13 +205,20 @@ impl<C: Copy + PartialEq> Ui<C> {
 
     pub fn wrap_lines(&self, text: &str, size: f32, width: f32, weight: crate::text::Weight) -> Vec<String> {
         let mut rows: Vec<String> = Vec::new();
+        let space = self.text.measure(" ", size, weight);
+        let mut row_width = 0.0f32;
         for word in text.split_whitespace() {
+            let word_width = self.text.measure(word, size, weight);
             match rows.last_mut() {
-                Some(row) if self.text.measure(&format!("{row} {word}"), size, weight) <= width => {
+                Some(row) if row_width + space + word_width <= width => {
                     row.push(' ');
                     row.push_str(word);
+                    row_width += space + word_width;
                 }
-                _ => rows.push(word.to_string()),
+                _ => {
+                    rows.push(word.to_string());
+                    row_width = word_width;
+                }
             }
         }
         if rows.is_empty() {

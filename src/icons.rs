@@ -1,9 +1,11 @@
 use crate::canvas::*;
-use crate::clip::clip_mask;
+use crate::clip::{active_clip, clip_mask};
 use std::cell::RefCell;
+use std::collections::HashMap;
+use std::hash::{BuildHasherDefault, Hasher};
 use tiny_skia::{Color, FillRule, LineCap, LineJoin, Path, PathBuilder, Pixmap, Rect, Stroke, Transform};
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Icon {
     Play,
     Pause,
@@ -571,8 +573,66 @@ fn polyline(builder: &mut PathBuilder, points: &[(f32, f32)]) {
     }
 }
 
+#[derive(Default)]
+struct FastHasher(u64);
+
+impl Hasher for FastHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        for &byte in bytes {
+            self.0 = (self.0 ^ byte as u64).wrapping_mul(0x0000_0100_0000_01B3);
+        }
+    }
+
+    fn write_u64(&mut self, value: u64) {
+        self.0 = (self.0.rotate_left(5) ^ value).wrapping_mul(0x517C_C1B7_2722_0A95);
+    }
+
+    fn write_u16(&mut self, value: u16) {
+        self.write_u64(value as u64);
+    }
+
+    fn write_u8(&mut self, value: u8) {
+        self.write_u64(value as u64);
+    }
+}
+
+type IconKey = (u8, u16, u8, u8, u8);
+
+struct IconMask {
+    offset_x: i32,
+    offset_y: i32,
+    width: usize,
+    height: usize,
+    alpha: Vec<u8>,
+}
+
+const ICON_CACHE_LIMIT: usize = 256;
+
 thread_local! {
+    static ICON_PATHS: RefCell<Vec<Option<(Option<Path>, Option<Path>)>>> = const { RefCell::new(Vec::new()) };
+    static ICON_MASKS: RefCell<HashMap<IconKey, IconMask, BuildHasherDefault<FastHasher>>> = RefCell::new(HashMap::default());
     static ICON_SCRATCH: RefCell<Vec<Pixmap>> = const { RefCell::new(Vec::new()) };
+}
+
+pub fn forget_icons() {
+    ICON_MASKS.with(|masks| masks.borrow_mut().clear());
+    ICON_SCRATCH.with(|scratch| scratch.borrow_mut().clear());
+}
+
+fn with_icon_paths<R>(icon: Icon, f: impl FnOnce(Option<&Path>, Option<&Path>) -> R) -> R {
+    ICON_PATHS.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        let index = icon as usize;
+        if cache.len() <= index {
+            cache.resize_with(index + 1, || None);
+        }
+        let pair = cache[index].get_or_insert_with(|| icon_paths(icon));
+        f(pair.0.as_ref(), pair.1.as_ref())
+    })
 }
 
 pub fn draw_icon(pixmap: &mut Pixmap, icon: Icon, cx: f32, cy: f32, size: f32, color: Color) {
@@ -581,11 +641,45 @@ pub fn draw_icon(pixmap: &mut Pixmap, icon: Icon, cx: f32, cy: f32, size: f32, c
 
 pub fn draw_icon_turned(pixmap: &mut Pixmap, icon: Icon, cx: f32, cy: f32, size: f32, color: Color, degrees: f32) {
     let alpha = color.alpha();
+    if alpha <= 0.002 || size <= 0.0 {
+        return;
+    }
+    let angle_key = if degrees == 0.0 {
+        Some(0u8)
+    } else if (degrees - 180.0).abs() < 0.01 {
+        Some(1u8)
+    } else {
+        None
+    };
+    if let Some(angle_key) = angle_key.filter(|_| size <= 96.0) {
+        let side = (size * 1.2).ceil() as u32 + 4;
+        let origin_x = cx - side as f32 / 2.0;
+        let origin_y = cy - side as f32 / 2.0;
+        let qx = (origin_x * 4.0).round() as i32;
+        let qy = (origin_y * 4.0).round() as i32;
+        let left = qx.div_euclid(4);
+        let top = qy.div_euclid(4);
+        let sub_x = (qx - left * 4) as u8;
+        let sub_y = (qy - top * 4) as u8;
+        let size_key = (size * 4.0).round().max(1.0) as u16;
+        let key = (icon as u8, size_key, sub_x, sub_y, angle_key);
+        let premultiplied = color.premultiply().to_color_u8();
+        ICON_MASKS.with(|masks| {
+            let mut masks = masks.borrow_mut();
+            if masks.len() >= ICON_CACHE_LIMIT && !masks.contains_key(&key) {
+                masks.clear();
+            }
+            let mask = masks.entry(key).or_insert_with(|| {
+                let snapped_size = size_key as f32 / 4.0;
+                let snapped_degrees = if angle_key == 1 { 180.0 } else { 0.0 };
+                rasterize_icon_mask(icon, side, side as f32 / 2.0 + sub_x as f32 / 4.0, side as f32 / 2.0 + sub_y as f32 / 4.0, snapped_size, snapped_degrees)
+            });
+            blend_icon_mask(pixmap, mask, left + mask.offset_x, top + mask.offset_y, premultiplied);
+        });
+        return;
+    }
     if alpha >= 0.996 || size > 96.0 {
         return draw_icon_opaque(pixmap, icon, cx, cy, size, color, degrees);
-    }
-    if alpha <= 0.002 {
-        return;
     }
     let side = (size * 1.2).ceil() as u32 + 4;
     let (left, top) = ((cx - side as f32 / 2.0).floor(), (cy - side as f32 / 2.0).floor());
@@ -611,6 +705,82 @@ pub fn draw_icon_turned(pixmap: &mut Pixmap, icon: Icon, cx: f32, cy: f32, size:
     });
 }
 
+fn rasterize_icon_mask(icon: Icon, side: u32, cx: f32, cy: f32, size: f32, degrees: f32) -> IconMask {
+    let Some(mut square) = Pixmap::new(side, side) else {
+        return IconMask { offset_x: 0, offset_y: 0, width: 0, height: 0, alpha: Vec::new() };
+    };
+    draw_icon_opaque(&mut square, icon, cx, cy, size, Color::WHITE, degrees);
+    let data = square.data();
+    let side = side as usize;
+    let (mut min_x, mut min_y, mut max_x, mut max_y) = (side, side, 0usize, 0usize);
+    for y in 0..side {
+        let row = y * side;
+        for x in 0..side {
+            if data[(row + x) * 4 + 3] != 0 {
+                min_x = min_x.min(x);
+                min_y = min_y.min(y);
+                max_x = max_x.max(x);
+                max_y = max_y.max(y);
+            }
+        }
+    }
+    if min_x > max_x || min_y > max_y {
+        return IconMask { offset_x: 0, offset_y: 0, width: 0, height: 0, alpha: Vec::new() };
+    }
+    let (width, height) = (max_x - min_x + 1, max_y - min_y + 1);
+    let mut alpha = Vec::with_capacity(width * height);
+    for y in min_y..=max_y {
+        let row = y * side;
+        for x in min_x..=max_x {
+            alpha.push(data[(row + x) * 4 + 3]);
+        }
+    }
+    IconMask { offset_x: min_x as i32, offset_y: min_y as i32, width, height, alpha }
+}
+
+fn blend_icon_mask(pixmap: &mut Pixmap, mask: &IconMask, x: i32, y: i32, color: tiny_skia::PremultipliedColorU8) {
+    if mask.width == 0 || mask.height == 0 {
+        return;
+    }
+    let (pw, ph) = (pixmap.width() as i32, pixmap.height() as i32);
+    let (left, top, right, bottom) = match active_clip(pixmap) {
+        Some(clip) => (clip.x0, clip.y0, clip.x1, clip.y1),
+        None => (0, 0, pw, ph),
+    };
+    let x0 = (left - x).max(0);
+    let y0 = (top - y).max(0);
+    let x1 = (right - x).min(mask.width as i32);
+    let y1 = (bottom - y).min(mask.height as i32);
+    if x0 >= x1 || y0 >= y1 {
+        return;
+    }
+    let source = [color.red() as u32, color.green() as u32, color.blue() as u32, color.alpha() as u32];
+    let opaque = [color.red(), color.green(), color.blue(), 255];
+    let data = pixmap.data_mut();
+    let stride = pw as usize * 4;
+    for my in y0..y1 {
+        let dst_row = (y + my) as usize * stride;
+        let src_row = my as usize * mask.width;
+        for mx in x0..x1 {
+            let coverage = mask.alpha[src_row + mx as usize] as u32;
+            if coverage == 0 {
+                continue;
+            }
+            let at = dst_row + (x + mx) as usize * 4;
+            if coverage == 255 && source[3] == 255 {
+                data[at..at + 4].copy_from_slice(&opaque);
+                continue;
+            }
+            let src_a = ((source[3] * coverage + 128) * 257) >> 16;
+            let keep = 255 - src_a;
+            for channel in 0..4 {
+                let over = ((source[channel] * coverage + 128) * 257) >> 16;
+                data[at + channel] = (over + (((data[at + channel] as u32 * keep + 128) * 257) >> 16)).min(255) as u8;
+            }
+        }
+    }
+}
+
 fn draw_icon_opaque(pixmap: &mut Pixmap, icon: Icon, cx: f32, cy: f32, size: f32, color: Color, degrees: f32) {
     let scale = size / 24.0;
     let transform = if degrees == 0.0 {
@@ -619,14 +789,65 @@ fn draw_icon_opaque(pixmap: &mut Pixmap, icon: Icon, cx: f32, cy: f32, size: f32
         Transform::from_translate(-12.0, -12.0).post_scale(scale, scale).post_rotate(degrees).post_translate(cx, cy)
     };
     let paint = solid(color);
-    let (fill, stroke) = icon_paths(icon);
-    if let Some(path) = fill {
-        pixmap.fill_path(&path, &paint, FillRule::Winding, transform, clip_mask(pixmap));
-        let soften = Stroke { width: 1.1, line_join: LineJoin::Round, ..Stroke::default() };
-        pixmap.stroke_path(&path, &paint, &soften, transform, clip_mask(pixmap));
+    let mask = clip_mask(pixmap);
+    with_icon_paths(icon, |fill, stroke| {
+        if let Some(path) = fill {
+            pixmap.fill_path(path, &paint, FillRule::Winding, transform, mask);
+            let soften = Stroke { width: 1.1, line_join: LineJoin::Round, ..Stroke::default() };
+            pixmap.stroke_path(path, &paint, &soften, transform, mask);
+        }
+        if let Some(path) = stroke {
+            let stroke = Stroke { width: 1.9, line_cap: LineCap::Round, line_join: LineJoin::Round, ..Stroke::default() };
+            pixmap.stroke_path(path, &paint, &stroke, transform, mask);
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cached_icon_matches_direct_render() {
+        forget_icons();
+        for (icon, color) in [
+            (Icon::Settings, Color::from_rgba8(240, 240, 240, 255)),
+            (Icon::Settings, Color::from_rgba8(240, 240, 240, 180)),
+            (Icon::Play, Color::from_rgba8(20, 20, 20, 255)),
+            (Icon::Volume, Color::from_rgba8(255, 255, 255, 160)),
+            (Icon::ChevronDown, Color::from_rgba8(200, 220, 255, 200)),
+        ] {
+            let mut cached = Pixmap::new(64, 64).unwrap();
+            let mut reference = Pixmap::new(64, 64).unwrap();
+            cached.fill(Color::from_rgba8(30, 40, 50, 255));
+            reference.fill(Color::from_rgba8(30, 40, 50, 255));
+            draw_icon(&mut cached, icon, 32.0, 32.0, 20.0, color);
+            let side = (20.0f32 * 1.2).ceil() as u32 + 4;
+            let left = (32.0 - side as f32 / 2.0).floor();
+            let mut scratch = Pixmap::new(side, side).unwrap();
+            let mut opaque = color;
+            opaque.set_alpha(1.0);
+            draw_icon_opaque(&mut scratch, icon, 32.0 - left, 32.0 - left, 20.0, opaque, 0.0);
+            blend_pixmap(&mut reference, &scratch, left as i32, left as i32, color.alpha());
+            let max_diff = cached.data().iter().zip(reference.data()).map(|(a, b)| (*a as i32 - *b as i32).abs()).max().unwrap();
+            let limit = if matches!(icon, Icon::Settings | Icon::Play | Icon::Volume) { 4 } else { 2 };
+            assert!(max_diff <= limit, "icon diff {max_diff}");
+        }
     }
-    if let Some(path) = stroke {
-        let stroke = Stroke { width: 1.9, line_cap: LineCap::Round, line_join: LineJoin::Round, ..Stroke::default() };
-        pixmap.stroke_path(&path, &paint, &stroke, transform, clip_mask(pixmap));
+
+    #[test]
+    fn cached_icon_respects_clip() {
+        forget_icons();
+        let mut frame = Pixmap::new(64, 64).unwrap();
+        frame.fill(Color::from_rgba8(10, 10, 10, 255));
+        crate::clip::push_clip(&frame, 32.0, 0.0, 32.0, 64.0);
+        draw_icon(&mut frame, Icon::Settings, 32.0, 32.0, 24.0, Color::WHITE);
+        crate::clip::pop_clip();
+        for y in 0..64usize {
+            for x in 0..32usize {
+                let at = (y * 64 + x) * 4;
+                assert_eq!(&frame.data()[at..at + 4], &[10, 10, 10, 255]);
+            }
+        }
     }
 }

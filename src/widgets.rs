@@ -341,36 +341,43 @@ impl<C: Copy + PartialEq> Ui<C> {
         let margin = 8.0 * s;
         let x = if menu.x + w > self.width as f32 - margin { menu.x - w } else { menu.x }.max(margin);
         let y = if menu.y + h > self.height as f32 - margin { menu.y - h } else { menu.y }.max(margin);
-        let pad = 52.0 * s;
-        let Some(mut layer) = Pixmap::new((w + 2.0 * pad).ceil() as u32, (h + 2.0 * pad).ceil() as u32) else { return };
-        canvas::draw_soft_shadow(&mut layer, pad, pad + 8.0 * s, w, h, 12.0 * s, 28.0 * s, 0.45);
-        canvas::fill_rounded_rect(&mut layer, pad, pad, w, h, 12.0 * s, surface(22, 0.97));
-        canvas::stroke_rounded_rect(&mut layer, pad, pad, w, h, 12.0 * s, 1.0, ink(0.10));
-        if !menu.title.is_empty() {
-            self.text.draw(&mut layer, menu.title, pad + 14.0 * s, pad + 9.0 * s, 13.0 * s, Weight::Regular, ink(SECONDARY), w - 28.0 * s, Align::Left);
-        }
-        let mut areas = Vec::new();
-        let mut item_y = header * s;
-        for item in menu.items {
-            let Some((label, control)) = item else {
-                canvas::fill_rect(&mut layer, pad + 8.0 * s, pad + item_y + MENU_DIVIDER * s / 2.0, w - 16.0 * s, 1.0, ink(0.08));
-                item_y += MENU_DIVIDER * s;
-                continue;
-            };
-            let hovered = if menu.open { self.hover_amount(*control) } else { 0.0 };
-            let (row_x, row_w, row_h) = (6.0 * s, w - 12.0 * s, MENU_ITEM_HEIGHT * s);
-            if hovered > 0.0 {
-                canvas::fill_rounded_rect(&mut layer, pad + row_x, pad + item_y, row_w, row_h, 8.0 * s, ink(0.09 * hovered));
+        let draw_body = |ui: &mut Self, destination: &mut Pixmap, origin_x: f32, origin_y: f32, areas: &mut Vec<(Area, C)>| {
+            canvas::draw_soft_shadow(destination, origin_x, origin_y + 8.0 * s, w, h, 12.0 * s, 28.0 * s, 0.45);
+            canvas::fill_rounded_rect(destination, origin_x, origin_y, w, h, 12.0 * s, surface(22, 0.97));
+            canvas::stroke_rounded_rect(destination, origin_x, origin_y, w, h, 12.0 * s, 1.0, ink(0.10));
+            if !menu.title.is_empty() {
+                ui.text.draw(destination, menu.title, origin_x + 14.0 * s, origin_y + 9.0 * s, 13.0 * s, Weight::Regular, ink(SECONDARY), w - 28.0 * s, Align::Left);
             }
-            let text_y = self.text.top_for_middle(pad + item_y + row_h / 2.0, 15.0 * s, Weight::Regular);
-            self.text.draw(&mut layer, label, pad + 16.0 * s, text_y, 15.0 * s, Weight::Regular, ink(mix(0.90, 1.0, hovered)), w - 32.0 * s, Align::Left);
-            areas.push((Area::new(x + row_x, y + item_y, row_w, row_h), *control));
-            item_y += row_h;
+            let mut item_y = header * s;
+            for item in menu.items {
+                let Some((label, control)) = item else {
+                    canvas::fill_rect(destination, origin_x + 8.0 * s, origin_y + item_y + MENU_DIVIDER * s / 2.0, w - 16.0 * s, 1.0, ink(0.08));
+                    item_y += MENU_DIVIDER * s;
+                    continue;
+                };
+                let hovered = if menu.open { ui.hover_amount(*control) } else { 0.0 };
+                let (row_x, row_w, row_h) = (6.0 * s, w - 12.0 * s, MENU_ITEM_HEIGHT * s);
+                if hovered > 0.0 {
+                    canvas::fill_rounded_rect(destination, origin_x + row_x, origin_y + item_y, row_w, row_h, 8.0 * s, ink(0.09 * hovered));
+                }
+                let text_y = ui.text.top_for_middle(origin_y + item_y + row_h / 2.0, 15.0 * s, Weight::Regular);
+                ui.text.draw(destination, label, origin_x + 16.0 * s, text_y, 15.0 * s, Weight::Regular, ink(mix(0.90, 1.0, hovered)), w - 32.0 * s, Align::Left);
+                areas.push((Area::new(x + row_x, y + item_y, row_w, row_h), *control));
+                item_y += row_h;
+            }
+        };
+        let mut areas = Vec::new();
+        if menu.fade >= 0.999 {
+            draw_body(self, target, x, y, &mut areas);
+        } else {
+            let pad = 52.0 * s;
+            let Some(mut layer) = Pixmap::new((w + 2.0 * pad).ceil() as u32, (h + 2.0 * pad).ceil() as u32) else { return };
+            draw_body(self, &mut layer, pad, pad, &mut areas);
+            let grow = 0.90 + 0.10 * menu.fade;
+            let transform = Transform::from_row(grow, 0.0, 0.0, grow, menu.x * (1.0 - grow), menu.y * (1.0 - grow));
+            let paint = PixmapPaint { opacity: menu.fade, ..Default::default() };
+            target.draw_pixmap((x - pad).round() as i32, (y - pad).round() as i32, layer.as_ref(), &paint, transform, None);
         }
-        let grow = 0.90 + 0.10 * menu.fade;
-        let transform = Transform::from_row(grow, 0.0, 0.0, grow, menu.x * (1.0 - grow), menu.y * (1.0 - grow));
-        let paint = PixmapPaint { opacity: menu.fade, ..Default::default() };
-        target.draw_pixmap((x - pad).round() as i32, (y - pad).round() as i32, layer.as_ref(), &paint, transform, None);
         if menu.open {
             self.push(Area::new(x, y, w, h), menu.background);
             self.controls.extend(areas);

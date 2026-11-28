@@ -46,8 +46,9 @@ PowerShell, from the kit's root.
 | Purpose | Command |
 |---|---|
 | Type check, after every batch of edits | `cargo check --all-targets` |
-| Tests (12, under a second once built) | `cargo test` |
+| Tests (18, AVX2 + SSE2 parity) | `cargo test` and `$env:BSC_SSE2='1'; cargo test` |
 | Run the gallery | `cargo run --example gallery` |
+| Benchmark gallery states | `$env:MIKE_STATE='home'; $env:MIKE_BENCH="$env:TEMP\mike_bench.txt"; cargo run --release --example gallery` |
 | Shots of the gallery | `.\preview.ps1 -States "home,settings"` |
 | Shots of an app built on the shell | `.\mike-ui\preview.ps1 -States "home"` from the app |
 | List every public function of a module | `Grep` for `pub fn` in `src/widgets.rs` |
@@ -77,22 +78,22 @@ All under `src/`. Sizes show what must not be read whole.
 
 | File | Lines | What it holds |
 |---|---|---|
-| `canvas.rs` | 1.2k | Shapes, images, shadows, gradients, integer and SIMD blends, the kept-picture cache, the shadow cache. Tests at the bottom. |
-| `text.rs` | 760 | `TextRenderer`: system fonts, fallback, colour emoji, glyph cache, `measure`, `fit`, `draw`, `index_at`. `Weight`, `Align`. |
-| `icons.rs` | 630 | `enum Icon` and one path per icon on a 24 unit grid, a path cache, `draw_icon`, `draw_icon_turned`. |
-| `shell.rs` | 490 | `trait App`, `Shell`, `WindowOptions`, `run`, `edit_key`. The only event loop. |
-| `widgets.rs` | 400 | Buttons, pills, switch, segmented, slider, scroll bar, field, menu, window buttons, veil, card, loading rows. |
+| `canvas.rs` | 2.1k | Shapes, images, single-channel shadows, gradients, integer and AVX2/SSE2 SIMD blends/reflections/scalers/shades/blur, kept-picture and shadow caches (`forget_kept`, `forget_shadows`). Tests at the bottom. |
+| `text.rs` | 1.1k | `TextRenderer`: system fonts, lazy-loaded fallback/emoji/GSUB tables, 95-entry ASCII LUT, precomputed `cap_height`, 1-pass `draw`, glyph cache (`trim_cache`), `measure`, `fit`, `index_at`. `Weight`, `Align`. |
+| `icons.rs` | 850 | `enum Icon` and one path per icon on a 24 unit grid, cached paths (`ICON_PATHS`), cropped single-channel alpha mask cache (`ICON_MASKS`, `forget_icons`), `draw_icon`, `draw_icon_turned`. |
+| `shell.rs` | 610 | `trait App`, `Shell`, `WindowOptions`, `run`, `edit_key`, adaptive animation pacing, `DWMWA_CLOAKED` sleep, minimize memory release (`release_hidden`), `MIKE_BENCH`. The only event loop. |
+| `widgets.rs` | 400 | Buttons, pills, switch, segmented, slider, scroll bar, field, menu (direct draw when settled), window buttons, veil, card, loading rows. |
 | `settings.rs` | 395 | The Settings window, its rows, `Appearance`, About, the update row, the changelog list. |
-| `ui.rs` | 275 | `Ui<C>`, `Area`, `Placement`, `Scroll`, hover fades, the size constants. |
+| `ui.rs` | 275 | `Ui<C>`, `Area`, `Placement`, `Scroll`, hover fades, O(N) `wrap_lines`, the size constants. |
 | `toasts.rs` | 210 | `Toasts<A>` and `Ui::toasts`. |
 | `motion.rs` | 170 | Durations, `Tween`, `Glide`, `mix`, speed and curve, still mode. |
-| `platform.rs` | 160 | Windows only: frameless hit testing, dark title bar, cloak, DPI awareness. Stubs elsewhere. |
+| `platform.rs` | 180 | Windows only: frameless hit testing, dark title bar, cloak, `cloaked_by_shell`, `animation_period`, DPI awareness. Stubs elsewhere. |
 | `text_edit.rs` | 150 | `TextEdit`: caret, selection, word moves. |
 | `color.rs` | 135 | The colour tokens and the scheme. |
 | `releases.rs` | 110 | `Release`, version order, history parsing, changelog dates. |
 | `storage.rs` | 105 | JSON read, the writer thread, `flush`, the log, the seal. |
 | `harness.rs` | 100 | `MIKE_*` variables, the fixed clock, stand-in pictures, `save_shot`. |
-| `clip.rs`, `present.rs`, `identity.rs`, `clipboard.rs` | under 80 each | The clip stack; the frame copy into the window; name, version, authors, folders; clipboard text. |
+| `clip.rs`, `present.rs`, `identity.rs`, `clipboard.rs` | under 80 each | The clip stack (`forget_mask`); the frame copy into the window; name, version, authors, folders; clipboard text. |
 
 Outside `src/`: `examples/gallery.rs` (the reference app), `preview.ps1` (the harness script), `harness/template/` (the scaffold an app gets), `docs/harness.md`, `skills/ui-harness/SKILL.md` (the full UI standard).
 
@@ -423,14 +424,41 @@ The user's taste, stated over time: smooth and never choppy; feature-filled and 
 
 ## Performance
 
-Every frame is drawn in software, so what is drawn every frame decides how the app feels. The budget an app inherits from Better SoundCloud: under 50 MB of RAM, a few percent of one core while animating, 0% idle.
+Every frame is drawn in software, so what is drawn every frame decides how the app feels on weak hardware and under heavy CPU load. The budget an app inherits from Better SoundCloud: under 50 MB of RAM, a few percent of one core while animating, 0% idle.
+
+### Core rules
 
 - High-rate paths (`compose`, per-frame drawing, an audio callback) allocate nothing and log nothing.
-- tiny-skia image fills and big path fills cost about 10 ns a pixel; integer loops about 1. Anything drawn every frame over more than a few thousand pixels goes through a cache and `canvas::blend_pixmap`.
-- Cache by whole-pixel size. Something that changes size every frame skips the cache.
-- Mouse movement over a control redraws the interface, so a still redraw stays cheap (3 to 10 ms at 1180x780), not only an animation frame.
-- A full-window scratch pixmap per frame is fine for the 180 ms a window fades, and wrong for a steady state. Draw direct once `amount >= 0.999`.
-- Measure before and after any change to a hot path. Do not reason about speed without a number.
+- tiny-skia image fills and big path fills cost about 10 ns a pixel; integer/SIMD loops about 1 ns. Anything drawn every frame over more than a few thousand pixels goes through a cache and `canvas::blend_pixmap` or `blend_scaled_*`.
+- Cache by whole-pixel (or quarter-pixel for icons/glyphs) size. Something that changes size every frame skips the cache.
+- Mouse movement over a control redraws the interface, so a still redraw stays cheap (1 to 3 ms at 1180x780), not only an animation frame.
+- Measure before and after any change to a hot path (`MIKE_BENCH` in the kit, `BSC_BENCH` in Better SoundCloud). Never reason about speed without a number.
+
+### Proven optimization patterns (for Opus/Fable)
+
+1. **Zero per-frame `Pixmap::new` allocations.**
+   - Use `clip::push_clip` / `pop_clip` to clip text fields and regions directly onto the target instead of allocating an offscreen `Pixmap` and blending it back.
+   - Draw settled menus, overlays and cards directly onto the target once `fade >= 0.999` (`Ui::menu` does this). While fading, reuse a tight-bounded scratch pixmap sized to the element plus its shadow padding (`blur * 1.5 + 2`), never a fresh full-window `Pixmap::new` every frame.
+   - Pass opacity directly (`draw_image_kept(..., opacity)`) instead of rendering to a scratch pixmap and blending at reduced alpha.
+2. **Single-channel (`u8`) alpha caches over RGBA.**
+   - Monochrome masks (soft shadows in `ShadowMask`, icons in `ICON_MASKS`, glyph coverage in `text.rs`) only need 1 byte per pixel cropped to their non-zero bounding box: 4× less RAM, 4× less memory bandwidth, tinted in a single blend pass.
+   - Note on `tiny-skia`: its `lowp::div255` computes `(v + 255) >> 8`, which has zero bias for `Color::WHITE` (`255`) but rounds up +1 per pass on darker colours. Rendering an icon mask in white once and multiplying the tint colour in `blend_icon_mask` is both faster and more accurate than multi-pass fill+stroke.
+3. **SIMD + SSE2 parity and pitfalls.**
+   - Hot pixel loops (`blend_span`, `fill_span_wide`, `reflect_span_wide`, `shade_span_const_wide`, `blend_shadow_span_wide`, `sample_scaled_span_wide`, `scale_bytes_wide`) run AVX2 when `wide_lanes()` is true, SSE2 otherwise, with a scalar tail.
+   - Every SIMD loop needs a unit test comparing AVX2, SSE2 and scalar. Always run both `cargo test` and `$env:BSC_SSE2='1'; cargo test`.
+   - **Pitfall:** Never add a branch (`movemask` + early skip) inside a memory-bandwidth-bound loop unless the skipped branch avoids loading the other buffer (like transparent runs in `blend_span`). Branching on opaque pixels in a mostly transparent/translucent stream costs +20–25%.
+   - **Pitfall:** Avoid integer division inside blur/resample inner loops; precompute a 32-bit reciprocal (`((1u64 << 32) / window + 1) as u32`) and prove exactness with a unit test (`box_blur_reciprocal_matches_division`).
+4. **Text and layout hot loops.**
+   - Keep printable ASCII on a direct LUT (`[Option<GlyphId>; 95]`) so common UI text never touches `HashMap` or fallback fonts.
+   - Lazy-load large fallback fonts (CJK, Symbols, `seguiemj.ttf`, GSUB ligatures) with `OnceLock` — saves ~50+ MB of mapped memory and startup parsing when unused.
+   - Precompute font metrics (`x_height`, `cap_height`), hoist clip/gamma/colour setup outside the per-glyph loop, and avoid `.into_owned()` allocations or redundant `measure()` passes when text fits.
+   - Word wrapping (`wrap_lines`) must measure `" "` once and accumulate width in O(N) — never O(N²) `format!("{row} {word}")`.
+5. **Shell pacing, heavy-load resilience and minimize RAM hygiene.**
+   - Pace animations to monitor refresh periods near 60 fps (`platform::animation_period`), not hardcoded 7 ms, and apply slow-frame backpressure (`period.max(frame_cost * 2).min(66 ms)`) so input never starves on slow or 100%-busy CPUs.
+   - Cache OS state like `last_cursor` so `set_cursor` is called only on changes.
+   - Check `platform::cloaked_by_shell` (`DWMWA_CLOAKED`) so windows on hidden virtual desktops sleep instead of animating.
+   - On minimize, drop all rebuildable buffers (`release_hidden` in `shell.rs`: shrink `frame` and softbuffer `surface` to 1×1, drop `ui.scratch`, call `forget_kept`, `forget_shadows`, `forget_icons`, `clip::forget_mask`, and `text.trim_cache`). Apps on the drawing layer alone should call all five cache-release helpers in their own minimize handler.
+   - Hash small integer cache keys with `FastHasher` (`BuildHasherDefault`) and single-lookup `.entry()` rather than default SipHash + `contains_key`/`get`/`insert`.
 
 ## What is next
 
@@ -439,9 +467,8 @@ Known gaps, in the order they pay off. Each is a task of its own; do not start o
 1. **Apps onto the upper layer.** filedump first (its widgets are the closest to the kit's), then Better GitHub, then Better SoundCloud: replace each app's own buttons, switches, segmented controls, sliders, menus, toasts and Settings rows with the kit's, one widget family at a time, with before and after shots.
 2. **The moving background and themes.** Port Better SoundCloud's `backdrop.rs` (and filedump's themes) as a `backdrop` module behind `App::compose`.
 3. **One harness.** Move the apps from `BSC_*`, `FD_*` and `BGH_*` to `MIKE_*` and to `preview.ps1` here.
-4. **`MIKE_BENCH`.** The variable is read and nothing uses it. Better SoundCloud's bench is the model.
-5. **Updates.** `releases.rs` parses history and `settings.rs` draws the row; the update client itself (manifest fetch, download, swap of the running exe) is still per app.
-6. **Not Windows.** `platform.rs` has stubs and `identity.rs` falls back to XDG folders, but nothing was built or run outside Windows.
+4. **Updates.** `releases.rs` parses history and `settings.rs` draws the row; the update client itself (manifest fetch, download, swap of the running exe) is still per app.
+5. **Not Windows.** `platform.rs` has stubs and `identity.rs` falls back to XDG folders, but nothing was built or run outside Windows.
 
 ## Finishing a change
 

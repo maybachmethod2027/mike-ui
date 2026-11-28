@@ -13,6 +13,7 @@ fn handle_of(window: &Window) -> Option<isize> {
 #[link(name = "dwmapi")]
 extern "system" {
     fn DwmSetWindowAttribute(window: isize, attribute: u32, value: *const core::ffi::c_void, size: u32) -> i32;
+    fn DwmGetWindowAttribute(window: isize, attribute: u32, value: *mut core::ffi::c_void, size: u32) -> i32;
 }
 
 #[cfg(windows)]
@@ -23,6 +24,8 @@ extern "system" {
 
 #[cfg(windows)]
 const CLOAK: u32 = 13;
+#[cfg(windows)]
+const CLOAKED: u32 = 14;
 #[cfg(windows)]
 const DARK_TITLE: [u32; 2] = [20, 19];
 #[cfg(windows)]
@@ -38,6 +41,25 @@ pub fn set_cloaked(window: &Window, cloaked: bool) {
     }
     #[cfg(not(windows))]
     let _ = (window, cloaked);
+}
+
+pub fn cloaked_by_shell(window: &Window) -> bool {
+    #[cfg(windows)]
+    if let Some(handle) = handle_of(window) {
+        let mut value = 0u32;
+        let ok = unsafe { DwmGetWindowAttribute(handle, CLOAKED, (&mut value as *mut u32).cast(), 4) } == 0;
+        return ok && value != 0;
+    }
+    #[cfg(not(windows))]
+    let _ = window;
+    false
+}
+
+pub fn animation_period(window: &Window) -> std::time::Duration {
+    let millihertz = window.current_monitor().and_then(|monitor| monitor.refresh_rate_millihertz()).unwrap_or(60_000).clamp(30_000, 360_000);
+    let divisor = ((millihertz + 30_000) / 60_000).max(1);
+    let rate = (millihertz / divisor).max(30_000);
+    std::time::Duration::from_micros((1_000_000_000u64 / rate as u64).clamp(12_000, 33_000))
 }
 
 pub fn dark_mode(window: &Window, dark: bool) {

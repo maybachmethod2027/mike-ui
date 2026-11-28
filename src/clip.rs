@@ -52,6 +52,12 @@ pub fn pop_clip() {
     });
 }
 
+pub fn forget_mask() {
+    CLIP_MASK.with(|slot| {
+        *slot.borrow_mut() = None;
+    });
+}
+
 pub(crate) fn active_clip(pixmap: &Pixmap) -> Option<Clip> {
     CLIPS.with(|clips| clips.borrow().last().copied()).filter(|clip| clip.width == pixmap.width() && clip.height == pixmap.height())
 }

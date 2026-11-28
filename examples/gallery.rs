@@ -500,7 +500,7 @@ impl App for Gallery {
 }
 
 fn main() {
-    if harness::variable("STATE").is_some() || harness::variable("SHOT").is_some() {
+    if harness::variable("STATE").is_some() || harness::variable("SHOT").is_some() || harness::variable("BENCH").is_some() {
         harness::enable();
     }
     let identity = mike_ui::identity!("Mike UI Gallery");

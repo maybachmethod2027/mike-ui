@@ -1,6 +1,9 @@
+use crate::canvas;
+use crate::clip;
 use crate::clipboard;
 use crate::color::{light, surface};
 use crate::harness::{self, Harness};
+use crate::icons;
 use crate::identity::Identity;
 use crate::platform;
 use crate::present;
@@ -22,7 +25,8 @@ pub const CARET_BLINK: Duration = Duration::from_millis(530);
 pub const DOUBLE_CLICK: Duration = Duration::from_millis(400);
 pub const CAPTION_HEIGHT: f32 = 40.0;
 pub const WHEEL_LINE: f32 = 100.0;
-const ANIMATION_FRAME: Duration = Duration::from_millis(7);
+const CLOAKED_POLL: Duration = Duration::from_millis(250);
+const MAX_ADAPTIVE_FRAME: Duration = Duration::from_millis(66);
 
 #[derive(Clone, Debug)]
 pub struct WindowOptions {
@@ -177,6 +181,10 @@ struct Runner<A: App> {
     graphics: Option<Graphics>,
     last_present: Instant,
     last_press: Option<(Instant, Option<A::Control>)>,
+    last_cursor: CursorIcon,
+    animation_period: Duration,
+    frame_cost: f32,
+    minimized: bool,
     caret_at: Instant,
     was_animating: bool,
     frames: u32,
@@ -196,6 +204,10 @@ pub fn run<A: App>(identity: Identity, options: WindowOptions, build: impl FnOnc
         graphics: None,
         last_present: Instant::now(),
         last_press: None,
+        last_cursor: CursorIcon::Default,
+        animation_period: Duration::from_millis(16),
+        frame_cost: 0.0,
+        minimized: false,
         caret_at: Instant::now(),
         was_animating: false,
         frames: 0,
@@ -211,6 +223,24 @@ impl<A: App> Runner<A> {
 
     fn animating(&mut self) -> bool {
         self.app.animating() || self.app.ui().hover_running()
+    }
+
+    fn release_hidden(&mut self) {
+        if let Some(graphics) = &mut self.graphics {
+            if let Some(tiny) = Pixmap::new(1, 1) {
+                graphics.frame = tiny;
+            }
+            if let Some(one) = NonZeroU32::new(1) {
+                let _ = graphics.surface.resize(one, one);
+            }
+        }
+        let ui = self.app.ui();
+        ui.scratch = None;
+        ui.text.trim_cache();
+        canvas::forget_kept();
+        canvas::forget_shadows();
+        icons::forget_icons();
+        clip::forget_mask();
     }
 
     fn resize(&mut self, width: u32, height: u32) {
@@ -234,6 +264,7 @@ impl<A: App> Runner<A> {
 
     fn draw(&mut self) {
         let Some(graphics) = &mut self.graphics else { return };
+        canvas::next_frame();
         self.app.ui().begin_frame();
         graphics.frame.fill(self.app.background());
         self.app.draw(&mut graphics.frame);
@@ -253,17 +284,24 @@ impl<A: App> Runner<A> {
     }
 
     fn redraw(&mut self) {
+        let started = Instant::now();
         self.rescale();
         self.draw();
         if self.app.ui().update_hover() {
             self.draw();
         }
         self.present();
+        let elapsed_ms = started.elapsed().as_secs_f32() * 1000.0;
+        self.frame_cost = if self.frame_cost == 0.0 { elapsed_ms } else { self.frame_cost * 0.8 + elapsed_ms * 0.2 };
         if let Some(shell) = &mut self.shell {
             shell.stale = false;
             let hover = self.app.ui().hover;
             let hand = hover.is_some_and(|control| !self.app.passive(control));
-            shell.window.set_cursor(if hand { CursorIcon::Pointer } else { CursorIcon::Default });
+            let cursor = if hand { CursorIcon::Pointer } else { CursorIcon::Default };
+            if cursor != self.last_cursor {
+                self.last_cursor = cursor;
+                shell.window.set_cursor(cursor);
+            }
         }
     }
 
@@ -278,6 +316,52 @@ impl<A: App> Runner<A> {
             let mut pixels = vec![0u32; (graphics.frame.width() * graphics.frame.height()) as usize];
             self.app.compose(&graphics.frame, &mut pixels);
             harness::save_shot(&path, graphics.frame.width(), graphics.frame.height(), &pixels);
+        }
+        event_loop.exit();
+    }
+
+    fn bench(&mut self, event_loop: &ActiveEventLoop) {
+        let Some(path) = self.harness.and_then(|harness| harness.bench.clone()) else { return };
+        self.rescale();
+        for _ in 0..5 {
+            self.draw();
+            self.app.ui().settle_hover();
+        }
+        let draw_runs = 60usize;
+        let mut draw_ms = Vec::with_capacity(draw_runs);
+        for _ in 0..draw_runs {
+            let started = Instant::now();
+            self.draw();
+            draw_ms.push(started.elapsed().as_secs_f64() * 1000.0);
+        }
+        let compose_runs = 30usize;
+        let mut compose_ms = Vec::with_capacity(compose_runs);
+        let (width, height) = self.graphics.as_ref().map_or((0, 0), |graphics| (graphics.frame.width(), graphics.frame.height()));
+        if let Some(graphics) = &self.graphics {
+            let mut pixels = vec![0u32; (width * height) as usize];
+            for _ in 0..compose_runs {
+                let started = Instant::now();
+                self.app.compose(&graphics.frame, &mut pixels);
+                compose_ms.push(started.elapsed().as_secs_f64() * 1000.0);
+            }
+        }
+        draw_ms.sort_by(f64::total_cmp);
+        compose_ms.sort_by(f64::total_cmp);
+        let draw_mean = draw_ms.iter().sum::<f64>() / draw_ms.len().max(1) as f64;
+        let draw_med = draw_ms.get(draw_ms.len() / 2).copied().unwrap_or(0.0);
+        let draw_worst = draw_ms.last().copied().unwrap_or(0.0);
+        let compose_mean = compose_ms.iter().sum::<f64>() / compose_ms.len().max(1) as f64;
+        let state = self.harness.map_or("", |harness| harness.state.as_str());
+        let label = if state.is_empty() { "default" } else { state };
+        let line = format!(
+            "{label} {width}x{height}: draw {draw_mean:.2} ms (med {draw_med:.2}, worst {draw_worst:.2}), compose {compose_mean:.2} ms\n"
+        );
+        print!("{line}");
+        if path.as_os_str() != "-" {
+            if let Some(parent) = path.parent().filter(|parent| !parent.as_os_str().is_empty()) {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let _ = std::fs::write(&path, line);
         }
         event_loop.exit();
     }
@@ -330,21 +414,30 @@ impl<A: App> ApplicationHandler<A::Event> for Runner<A> {
             ui.cursor = cursor;
         }
         self.graphics = Some(Graphics { surface, frame });
+        self.animation_period = platform::animation_period(&window);
         self.shell = Some(Shell { display_scale: window.scale_factor() as f32, window: window.clone(), proxy: self.proxy.clone(), modifiers: ModifiersState::empty(), focused: true, stale: true, quit: false });
         self.rescale();
         self.with_shell(|app, shell| app.started(shell));
         if self.harness.is_some_and(|harness| harness.shot.is_some()) {
             return self.shoot(event_loop);
         }
-        self.redraw();
+        if self.harness.is_some_and(|harness| harness.bench.is_some()) {
+            return self.bench(event_loop);
+        }
+        self.draw();
         if self.still() {
             self.app.ui().settle_hover();
+            self.draw();
+        } else if self.app.ui().update_hover() {
+            self.draw();
         }
-        self.redraw();
         platform::set_cloaked(&window, true);
         window.set_visible(true);
         self.present();
         platform::set_cloaked(&window, false);
+        if let Some(shell) = &mut self.shell {
+            shell.stale = false;
+        }
     }
 
     fn new_events(&mut self, _event_loop: &ActiveEventLoop, _cause: StartCause) {
@@ -369,8 +462,14 @@ impl<A: App> ApplicationHandler<A::Event> for Runner<A> {
             WindowEvent::CloseRequested => return self.finish(event_loop),
             WindowEvent::RedrawRequested => self.redraw(),
             WindowEvent::Resized(size) => {
-                self.resize(size.width, size.height);
-                self.redraw();
+                if size.width > 0 && size.height > 0 {
+                    self.minimized = false;
+                    self.resize(size.width, size.height);
+                    if let Some(shell) = &self.shell {
+                        self.animation_period = platform::animation_period(&shell.window);
+                    }
+                    self.redraw();
+                }
             }
             WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
                 self.with_shell(|_, shell| {
@@ -467,13 +566,29 @@ impl<A: App> ApplicationHandler<A::Event> for Runner<A> {
             return self.finish(event_loop);
         }
         if self.shell.as_ref().is_some_and(|shell| shell.window.is_minimized().unwrap_or(false)) {
+            if !self.minimized {
+                self.minimized = true;
+                self.release_hidden();
+            }
             return event_loop.set_control_flow(ControlFlow::Wait);
+        }
+        if self.minimized {
+            self.minimized = false;
+            if let Some(size) = self.shell.as_ref().map(|shell| shell.window.inner_size()) {
+                self.resize(size.width, size.height);
+            }
+            self.with_shell(|_, shell| shell.request_redraw());
+        }
+        if self.shell.as_ref().is_some_and(|shell| platform::cloaked_by_shell(&shell.window)) {
+            return event_loop.set_control_flow(ControlFlow::WaitUntil(Instant::now() + CLOAKED_POLL));
         }
         let mut wake = None;
         self.with_shell(|app, shell| wake = app.tick(shell));
         let animating = self.animating();
         if animating || self.was_animating {
-            let due = self.last_present + ANIMATION_FRAME;
+            let adaptive = Duration::from_secs_f32((self.frame_cost * 2.0 / 1000.0).max(0.0));
+            let period = self.animation_period.max(adaptive).min(MAX_ADAPTIVE_FRAME);
+            let due = self.last_present + period;
             if Instant::now() >= due {
                 self.with_shell(|_, shell| shell.request_redraw());
             }
