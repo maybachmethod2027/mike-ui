@@ -62,5 +62,5 @@ The harness lives in the `harness/` folder of the app, which the script hides fr
 
 ## For coding agents
 
-`AGENTS.md` holds the rules an app built on this kit follows, and the recipe for a new app.
+`CLAUDE.md` holds the rules, the traps, the recipes for a new app and for a control, and how to change the kit without breaking the apps on it.
 `skills/ui-harness/SKILL.md` is the UI standard the kit was built by.
