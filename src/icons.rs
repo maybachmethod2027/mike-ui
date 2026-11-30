@@ -187,16 +187,12 @@ fn icon_paths(icon: Icon) -> (Option<Path>, Option<Path>) {
             path.close();
         }
         Icon::Lyrics => {
-            for side in [-1.0f32, 1.0] {
-                let x = |dx: f32| 12.0 + side * dx;
-                stroke.move_to(x(9.0), 5.0);
-                stroke.line_to(x(4.0), 5.0);
-                stroke.cubic_to(x(1.8), 5.0, x(0.0), 6.8, x(0.0), 9.0);
-                stroke.line_to(x(0.0), 20.0);
-                stroke.quad_to(x(0.0), 17.0, x(3.0), 17.0);
-                stroke.line_to(x(9.0), 17.0);
-                stroke.close();
-            }
+            push_rounded_rect(&mut stroke, 9.0, 2.5, 6.0, 11.0, 3.0);
+            stroke.move_to(5.5, 11.0);
+            stroke.cubic_to(5.5, 15.2, 8.4, 17.8, 12.0, 17.8);
+            stroke.cubic_to(15.6, 17.8, 18.5, 15.2, 18.5, 11.0);
+            polyline(&mut stroke, &[(12.0, 17.8), (12.0, 21.0)]);
+            polyline(&mut stroke, &[(8.5, 21.0), (15.5, 21.0)]);
         }
         Icon::Comments => {
             stroke.move_to(7.0, 4.5);
@@ -295,8 +291,8 @@ fn icon_paths(icon: Icon) -> (Option<Path>, Option<Path>) {
             fill.close();
         }
         Icon::Video => {
-            push_rounded_rect(&mut stroke, 3.0, 5.5, 18.0, 13.0, 3.0);
-            polyline(&mut fill, &[(10.0, 9.0), (15.5, 12.0), (10.0, 15.0)]);
+            push_rounded_rect(&mut stroke, 2.5, 4.5, 19.0, 15.0, 3.5);
+            polyline(&mut fill, &[(9.5, 8.0), (16.5, 12.0), (9.5, 16.0)]);
             fill.close();
         }
         Icon::WindowRestore => {
