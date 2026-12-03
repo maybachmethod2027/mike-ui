@@ -1,0 +1,19 @@
+[package]
+name = "mike_ui"
+version = "0.1.0"
+edition = "2021"
+authors = ["mike"]
+description = "Software-drawn desktop UI kit: canvas, text, motion, widgets, settings, window shell and preview harness."
+
+[dependencies]
+ab_glyph = "0.2"
+ttf-parser = { version = "0.25", default-features = false, features = ["std", "opentype-layout", "variable-fonts"] }
+memmap2 = "0.9"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+softbuffer = { version = "0.4", default-features = false }
+tiny-skia = { version = "0.11", default-features = false, features = ["std", "simd", "png-format"] }
+winit = { version = "0.30", default-features = false, features = ["rwh_06"] }
+
+[target.'cfg(windows)'.dependencies]
+clipboard-win = "5"
