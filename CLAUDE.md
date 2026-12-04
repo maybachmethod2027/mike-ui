@@ -80,7 +80,7 @@ All under `src/`. Sizes show what must not be read whole.
 | File | Lines | What it holds |
 |---|---|---|
 | `canvas.rs` | 2.1k | Shapes, images, single-channel shadows, gradients, integer and AVX2/SSE2 SIMD blends/reflections/scalers/shades/blur, kept-picture and shadow caches (`forget_kept`, `forget_shadows`). Tests at the bottom. |
-| `text.rs` | 1.1k | `TextRenderer`: system fonts, lazy-loaded fallback/emoji/GSUB tables, 95-entry ASCII LUT, precomputed `cap_height`, 1-pass `draw`, glyph cache (`trim_cache`), `measure`, `fit`, `index_at`. `Weight`, `Align`. |
+| `text.rs` | 1.1k | `TextRenderer`: system fonts, lazy-loaded fallback/emoji/GSUB tables, 95-entry ASCII LUT, precomputed `cap_height`, 1-pass `draw`, glyph cache (`trim_cache`), `measure`, `fit`, `index_at`. `Weight`, `Align`. Font tables per system (`PRIMARY_NAMES`, `FALLBACK_NAMES`, `EMOJI_NAME`): on a Mac, San Francisco is one variable font set to 400 and 700 (`load_primary`), and Apple Color Emoji holds PNG pictures (sbix), drawn by `render_raster_glyph`. |
 | `icons.rs` | 850 | `enum Icon` and one path per icon on a 24 unit grid, cached paths (`ICON_PATHS`), cropped single-channel alpha mask cache (`ICON_MASKS`, `forget_icons`), `draw_icon`, `draw_icon_turned`. |
 | `shell.rs` | 610 | `trait App`, `Shell`, `WindowOptions`, `run`, `edit_key`, adaptive animation pacing, `DWMWA_CLOAKED` sleep, minimize memory release (`release_hidden`), `MIKE_BENCH`. The only event loop. |
 | `widgets.rs` | 400 | Buttons, pills, switch, segmented, slider, scroll bar, field, menu (direct draw when settled), window buttons, veil, card, loading rows. |
@@ -472,7 +472,7 @@ Known gaps, in the order they pay off. Each is a task of its own; do not start o
 2. **The moving background and themes.** Port Better SoundCloud's `backdrop.rs` (and filedump's themes) as a `backdrop` module behind `App::compose`.
 3. **One harness.** Move the apps from `BSC_*`, `FD_*` and `BGH_*` to `MIKE_*` and to `preview.ps1` here.
 4. **Updates.** `releases.rs` parses history and `settings.rs` draws the row; the update client itself (manifest fetch, download, swap of the running exe) is still per app.
-5. **Not Windows.** `platform.rs` has stubs and `identity.rs` falls back to XDG folders, but nothing was built or run outside Windows.
+5. **Not Windows.** `platform.rs` has stubs and `identity.rs` falls back to XDG folders. `text.rs` has Mac font tables, run in Better SoundCloud and in gallery shots on an Intel Mac (macOS 15); the shell there still draws Windows' window buttons at the top right.
 
 ## Finishing a change
 

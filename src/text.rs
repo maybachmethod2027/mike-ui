@@ -1,7 +1,7 @@
 use crate::canvas::*;
 use crate::clip::active_clip;
 use crate::color::*;
-use ab_glyph::{Font, FontRef, GlyphId, PxScale, ScaleFont};
+use ab_glyph::{Font, FontRef, GlyphId, PxScale, ScaleFont, VariableFont};
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
@@ -65,6 +65,7 @@ struct EmojiFont {
     index: usize,
     face: ttf_parser::Face<'static>,
     ligatures: Vec<ttf_parser::gsub::LigatureSubstitution<'static>>,
+    raster: bool,
 }
 
 impl EmojiFont {
@@ -80,7 +81,12 @@ impl EmojiFont {
                 }
             }
         }
-        Some(EmojiFont { index, face, ligatures })
+        let raster = face.tables().sbix.is_some() || face.tables().cbdt.is_some();
+        Some(EmojiFont { index, face, ligatures, raster })
+    }
+
+    fn colour(&self, id: GlyphId) -> bool {
+        self.raster || self.face.is_color_glyph(ttf_parser::GlyphId(id.0))
     }
 
     fn ligature(&self, glyphs: &[(usize, usize, GlyphId)]) -> Option<(GlyphId, usize)> {
@@ -337,6 +343,9 @@ struct ColourGlyph {
 
 fn render_colour_glyph(face: &ttf_parser::Face<'static>, id: GlyphId, pixels_per_unit: f32) -> Option<ColourGlyph> {
     let glyph = ttf_parser::GlyphId(id.0);
+    if !face.is_color_glyph(glyph) {
+        return render_raster_glyph(face, glyph, pixels_per_unit);
+    }
     let advance = face.glyph_hor_advance(glyph).unwrap_or(face.units_per_em()) as f32;
     let (mut x_min, mut x_max, mut y_min, mut y_max) = (0.0f32, advance, face.descender() as f32, face.ascender() as f32);
     if let Some(bounds) = face.glyph_bounding_box(glyph) {
@@ -362,6 +371,25 @@ fn render_colour_glyph(face: &ttf_parser::Face<'static>, id: GlyphId, pixels_per
     };
     face.paint_color_glyph(glyph, 0, ttf_parser::RgbaColor::new(255, 255, 255, 255), &mut painter)?;
     let image = painter.layers.into_iter().next()?;
+    Some(ColourGlyph { left, top, image })
+}
+
+fn render_raster_glyph(face: &ttf_parser::Face<'static>, glyph: ttf_parser::GlyphId, pixels_per_unit: f32) -> Option<ColourGlyph> {
+    let wanted = (face.units_per_em() as f32 * pixels_per_unit).clamp(1.0, u16::MAX as f32);
+    let raster = face.glyph_raster_image(glyph, wanted.ceil() as u16)?;
+    if raster.format != ttf_parser::RasterImageFormat::PNG || raster.pixels_per_em == 0 {
+        return None;
+    }
+    let source = Pixmap::decode_png(raster.data).ok()?;
+    let scale = wanted / raster.pixels_per_em as f32;
+    let width = ((source.width() as f32 * scale).round() as u32).max(1);
+    let height = ((source.height() as f32 * scale).round() as u32).max(1);
+    let mut image = Pixmap::new(width, height)?;
+    let paint = tiny_skia::PixmapPaint { quality: tiny_skia::FilterQuality::Bicubic, ..tiny_skia::PixmapPaint::default() };
+    let fit = Transform::from_scale(width as f32 / source.width() as f32, height as f32 / source.height() as f32);
+    image.draw_pixmap(0, 0, source.as_ref(), &paint, fit, None);
+    let left = (raster.x as f32 * scale).round() as i32;
+    let top = (-(raster.y as f32 + source.height() as f32) * scale).round() as i32;
     Some(ColourGlyph { left, top, image })
 }
 
@@ -417,6 +445,14 @@ fn load_named(folder: &std::path::Path, names: &[&str]) -> Option<LoadedFont> {
     names.iter().find_map(|name| map_font(&folder.join(name), 0)).map(LoadedFont::from_font)
 }
 
+fn load_primary(folder: &std::path::Path, (names, weight): (&[&str], Option<f32>)) -> Option<LoadedFont> {
+    let mut font = names.iter().find_map(|name| map_font(&folder.join(name), 0))?;
+    if let Some(weight) = weight {
+        font.set_variation(b"wght", weight);
+    }
+    Some(LoadedFont::from_font(font))
+}
+
 enum Glyphs<'r, 't> {
     Plain { renderer: &'r TextRenderer, chars: std::str::CharIndices<'t>, weight: Weight },
     Shaped(std::vec::IntoIter<(usize, usize, GlyphId)>),
@@ -438,6 +474,14 @@ impl Iterator for Glyphs<'_, '_> {
     }
 }
 
+#[cfg(not(target_os = "macos"))]
+const PRIMARY_NAMES: [(&[&str], Option<f32>); 3] = [
+    (&["SegUIVar.ttf", "segoeui.ttf", "arial.ttf"], None),
+    (&["segoeuib.ttf", "seguisb.ttf", "arialbd.ttf"], None),
+    (&["CascadiaMono.ttf", "consola.ttf", "cour.ttf"], None),
+];
+
+#[cfg(not(target_os = "macos"))]
 const FALLBACK_NAMES: [&[&str]; 5] = [
     &["seguisym.ttf"],
     &["msyh.ttc", "msyh.ttf"],
@@ -446,15 +490,42 @@ const FALLBACK_NAMES: [&[&str]; 5] = [
     &["Nirmala.ttf", "Nirmala.ttc"],
 ];
 
+#[cfg(not(target_os = "macos"))]
+const EMOJI_NAME: &str = "seguiemj.ttf";
+
+#[cfg(not(target_os = "macos"))]
+fn font_folder() -> PathBuf {
+    std::env::var_os("WINDIR").map(PathBuf::from).unwrap_or_else(|| "C:\\Windows".into()).join("Fonts")
+}
+
+#[cfg(target_os = "macos")]
+const PRIMARY_NAMES: [(&[&str], Option<f32>); 3] = [
+    (&["SFNS.ttf", "HelveticaNeue.ttc", "Supplemental/Arial.ttf"], Some(400.0)),
+    (&["SFNS.ttf", "Supplemental/Arial Bold.ttf"], Some(700.0)),
+    (&["SFNSMono.ttf", "Menlo.ttc", "Courier.ttc"], Some(400.0)),
+];
+
+#[cfg(target_os = "macos")]
+const FALLBACK_NAMES: [&[&str]; 5] = [
+    &["Apple Symbols.ttf"],
+    &["Hiragino Sans GB.ttc", "STHeiti Medium.ttc"],
+    &["ヒラギノ角ゴシック W3.ttc", "AquaKana.ttc"],
+    &["AppleSDGothicNeo.ttc"],
+    &["Kohinoor.ttc"],
+];
+
+#[cfg(target_os = "macos")]
+const EMOJI_NAME: &str = "Apple Color Emoji.ttc";
+
+#[cfg(target_os = "macos")]
+fn font_folder() -> PathBuf {
+    PathBuf::from("/System/Library/Fonts")
+}
+
 impl TextRenderer {
     pub fn new() -> TextRenderer {
-        let folder = std::env::var_os("WINDIR")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| "C:\\Windows".into())
-            .join("Fonts");
-        let regular = load_named(&folder, &["SegUIVar.ttf", "segoeui.ttf", "arial.ttf"]);
-        let bold = load_named(&folder, &["segoeuib.ttf", "seguisb.ttf", "arialbd.ttf"]);
-        let mono = load_named(&folder, &["CascadiaMono.ttf", "consola.ttf", "cour.ttf"]);
+        let folder = font_folder();
+        let [regular, bold, mono] = PRIMARY_NAMES.map(|names| load_primary(&folder, names));
         let has_regular = regular.is_some();
         let has_bold = bold.is_some();
         let has_mono = mono.is_some();
@@ -516,7 +587,7 @@ impl TextRenderer {
     }
 
     fn emoji_raw_bytes_from(folder: &std::path::Path, cell: &OnceLock<Option<&'static [u8]>>) -> Option<&'static [u8]> {
-        *cell.get_or_init(|| map_bytes(&folder.join("seguiemj.ttf")))
+        *cell.get_or_init(|| map_bytes(&folder.join(EMOJI_NAME)))
     }
 
     fn emoji_font(&self) -> Option<&EmojiFont> {
@@ -620,7 +691,7 @@ impl TextRenderer {
         let Some((_, font, id)) = self.glyphs(text, Weight::Regular).find(|(_, font, _)| *font == index) else { return middle - size * 0.62 };
         let ascent = self.ascent(size, Weight::Regular);
         let Some(emoji) = Self::emoji_font_from(&self.folder, self.emoji_index, &self.emoji_bytes, &self.emoji) else { return middle - size * 0.62 };
-        if !emoji.face.is_color_glyph(ttf_parser::GlyphId(id.0)) {
+        if !emoji.colour(id) {
             return middle - size * 0.62;
         }
         let Some(loaded) = Self::slot_from(&self.slots, &self.folder, &self.emoji_bytes, font) else { return middle - size * 0.62 };
@@ -869,7 +940,7 @@ impl TextRenderer {
             }
             previous = Some((font, id));
             if font == emoji_index {
-                if let Some(emoji) = Self::emoji_font_from(folder, emoji_index, emoji_bytes, emoji_slot).filter(|e| e.face.is_color_glyph(ttf_parser::GlyphId(id.0))) {
+                if let Some(emoji) = Self::emoji_font_from(folder, emoji_index, emoji_bytes, emoji_slot).filter(|e| e.colour(id)) {
                     let key = (id.0, size_key);
                     let pixels_per_unit = scale.y / loaded.font.height_unscaled();
                     let face = &emoji.face;
