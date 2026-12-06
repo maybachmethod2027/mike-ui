@@ -9,6 +9,7 @@ use crate::text::{Align, Weight};
 use crate::text_edit::TextEdit;
 use crate::ui::{Area, Ui, BUTTON_TEXT, SECONDARY, SECONDARY_TEXT, WINDOW_TITLE};
 use qrcodegen::{QrCode, QrCodeEcc};
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -36,6 +37,7 @@ pub enum GateControl {
     Primary,
     Secondary,
     CopyKey,
+    SaveCodes,
     Manage,
 }
 
@@ -88,6 +90,7 @@ enum Block {
     Note,
     Line(&'static str),
     Codes,
+    Keep,
     Profile,
     Status,
     Manage,
@@ -140,6 +143,33 @@ fn link_service(service: &str) -> &str {
     }
 }
 
+fn downloads() -> PathBuf {
+    let home = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")).map(PathBuf::from).unwrap_or_default();
+    let folder = home.join("Downloads");
+    if folder.is_dir() {
+        folder
+    } else {
+        home
+    }
+}
+
+fn free_path(folder: &Path, stem: &str) -> PathBuf {
+    (0..1000)
+        .map(|number| if number == 0 { folder.join(format!("{stem}.txt")) } else { folder.join(format!("{stem} ({number}).txt")) })
+        .find(|path| !path.exists())
+        .unwrap_or_else(|| folder.join(format!("{stem}.txt")))
+}
+
+fn reveal(path: &Path) {
+    if cfg!(windows) {
+        let _ = std::process::Command::new("explorer").arg("/select,").arg(path).spawn();
+    } else if cfg!(target_os = "macos") {
+        let _ = std::process::Command::new("open").arg("-R").arg(path).spawn();
+    } else if let Some(folder) = path.parent() {
+        let _ = std::process::Command::new("xdg-open").arg(folder).spawn();
+    }
+}
+
 fn grouped(secret: &str) -> String {
     let letters: Vec<char> = secret.chars().collect();
     letters.chunks(4).map(|chunk| chunk.iter().collect::<String>()).collect::<Vec<_>>().join(" ")
@@ -187,6 +217,7 @@ pub struct Gate {
     appear: Tween,
     checked_at: Instant,
     copied: bool,
+    saved: Option<bool>,
     card: Area,
 }
 
@@ -221,6 +252,7 @@ impl Gate {
             appear: Tween::settled(1.0),
             checked_at: Instant::now(),
             copied: false,
+            saved: None,
             card: Area::new(0.0, 0.0, 0.0, 0.0),
         };
         gate.enter(step);
@@ -247,6 +279,7 @@ impl Gate {
         self.error.clear();
         self.busy = false;
         self.copied = false;
+        self.saved = None;
         self.focus = fields(step).first().copied();
         self.edits[slot(GateField::Code)].set(String::new());
         if step == Step::SignUp {
@@ -295,6 +328,21 @@ impl Gate {
             }
             Answer::Checked(answer)
         });
+    }
+
+    fn save_codes(&mut self) {
+        let account = self.session.as_ref().map(|session| session.account.clone()).unwrap_or_default();
+        let mut text = format!("Day Ones recovery codes for @{} ({})\r\nEach works once, in place of a code from the authenticator app.\r\n\r\n", account.username, account.email);
+        for code in &self.recovery {
+            text.push_str(code);
+            text.push_str("\r\n");
+        }
+        let path = free_path(&downloads(), "Day Ones recovery codes");
+        let done = std::fs::write(&path, text).is_ok();
+        if done {
+            reveal(&path);
+        }
+        self.saved = Some(done);
     }
 
     fn submit(&mut self) -> Option<GateAction> {
@@ -528,6 +576,10 @@ impl Gate {
             }
             Some(GateControl::Primary) => self.submit(),
             Some(GateControl::Secondary) => self.secondary(),
+            Some(GateControl::SaveCodes) => {
+                self.save_codes();
+                None
+            }
             Some(GateControl::CopyKey) => {
                 if let Some(draft) = &self.draft {
                     clipboard::write(&draft.secret);
@@ -639,7 +691,7 @@ impl Gate {
                 Block::Line("Single use, in place of a code (shown once)"),
                 Block::Codes,
                 Block::Primary("Saved them"),
-                Block::Secondary(if self.copied { "Copied" } else { "Copy" }),
+                Block::Keep,
             ]),
             Step::Waiting => {
                 blocks.extend([Block::Profile, Block::Status, Block::Manage, Block::Secondary("Sign out")]);
@@ -656,7 +708,7 @@ impl Gate {
             Block::Title(_) => 34.0,
             Block::Linked => 56.0,
             Block::Field(_) => metrics.field,
-            Block::Primary(_) | Block::Secondary(_) | Block::Manage => metrics.button,
+            Block::Primary(_) | Block::Secondary(_) | Block::Manage | Block::Keep => metrics.button,
             Block::Error => 18.0,
             Block::Qr => metrics.qr,
             Block::Key => 58.0,
@@ -789,6 +841,17 @@ impl Gate {
                     let top = self.ui.text.top_for_middle(y + 12.0 * s, 14.0 * s, Weight::Regular);
                     self.ui.text.draw(frame, code, x, top, 14.0 * s, Weight::Regular, ink(1.0), column, Align::Center);
                 }
+            }
+            Block::Keep => {
+                let half = ((area.w - metrics.gap * s) / 2.0).floor();
+                let copy = if self.copied { "Copied" } else { "Copy" };
+                self.wide(frame, Area::new(area.x, area.y, half, area.h), copy, false, true, GateControl::Secondary);
+                let save = match self.saved {
+                    Some(true) => "Saved to Downloads",
+                    Some(false) => "Not saved",
+                    None => "Save to file",
+                };
+                self.wide(frame, Area::new(area.right() - half, area.y, half, area.h), save, false, true, GateControl::SaveCodes);
             }
             Block::Profile => self.draw_profile(frame, area),
             Block::Status => {
