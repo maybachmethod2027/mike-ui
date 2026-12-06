@@ -234,6 +234,10 @@ impl Gate {
         self.step
     }
 
+    pub fn prefill_mut(&mut self) -> Option<&mut Prefill> {
+        self.prefill.as_mut()
+    }
+
     pub fn note(&mut self, message: &str) {
         self.error = message.to_string();
     }
