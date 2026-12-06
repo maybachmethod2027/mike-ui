@@ -31,7 +31,7 @@ Not linked, and why:
 
 1. **No comments in kit code.** None: no doc comments, no section banners, no `TODO`. A name says what; a rule that needs a sentence goes in this file or in `docs/`. This holds for `src/`, `examples/` and `harness/template/`. Apps have their own rule (Better SoundCloud allows short "why" comments).
 2. **Plain whole words for names**, the way a careful engineer in 1972 would name things: `equalizer_frequencies`, `track_changed`, `next_index`. No abbreviations (`cfg`, `btn`, `idx`, `ctx`, `impl` as a word). The existing short names `s` (scale), `w`, `h`, `x`, `y` in drawing code stay.
-3. **Nothing app-specific in the kit.** No service, no brand colour, no app name, no network. An app sets its accent with `color::set_accent`, its dark lift with `color::set_dark_lift` and its name through `identity!`.
+3. **Nothing app-specific in the kit.** No service, no brand colour, no app name, no network. The one exception, chosen by the owner: the Day Ones account (`account.rs`, `gate.rs`, behind the default `account` feature), which every app shares. An app sets its accent with `color::set_accent`, its dark lift with `color::set_dark_lift` and its name through `identity!`.
 4. **A public signature is a contract with three apps.** Adding is free. Changing or removing breaks every app at its next submodule move. Before either, search the apps for the name (see "Changing the kit safely").
 5. **Anything drawn is looked at.** A change to what is drawn gets shots, read with the Read tool and judged, before it is called done.
 6. **The smallest change that does the job.** No refactor, rename or new dependency the task did not ask for. A new dependency needs a use every app shares.
@@ -94,9 +94,11 @@ All under `src/`. Sizes show what must not be read whole.
 | `releases.rs` | 110 | `Release`, version order, history parsing, changelog dates. |
 | `storage.rs` | 105 | JSON read, the writer thread, `flush`, the log, the seal. |
 | `harness.rs` | 100 | `MIKE_*` variables, the fixed clock, stand-in pictures, `save_shot`. |
+| `gate.rs` | 900 | The Day Ones sign-in screen drawn over an app: sign in, code, create account, two-factor (QR, key, the gray note), recovery codes, waiting for approval. `Gate`, `GateAction`, `Prefill`, `Gate::preview`. |
+| `account.rs` | 380 | The Day Ones client (`Client`: sign up, confirm, sign in, code, me, link, sign out), `Account`, `Session`, `Fault`, the shared session file (DPAPI sealed, `load`, `save`, `forget`), `device`. |
 | `clip.rs`, `present.rs`, `identity.rs`, `clipboard.rs` | under 80 each | The clip stack (`forget_mask`); the frame copy into the window; name, version, authors, folders; clipboard text. |
 
-Outside `src/`: `examples/gallery.rs` (the reference app), `preview.ps1` (the harness script), `harness/template/` (the scaffold an app gets), `docs/harness.md`, `skills/ui-harness/SKILL.md` (the full UI standard).
+Outside `src/`: `examples/gallery.rs` (the reference app), `examples/day_ones.rs` (the sign-in gate alone; states `signin`, `error`, `signinlinked`, `signup`, `twofactor`, `code`, `recovery`, `waiting`), `preview.ps1` (the harness script), `harness/template/` (the scaffold an app gets), `docs/harness.md`, `skills/ui-harness/SKILL.md` (the full UI standard).
 
 ## The model
 
@@ -355,6 +357,18 @@ Override `App::compose(frame, out)`: draw the background into `out`, then blend 
 ### A new icon
 
 A variant at the end of `enum Icon` and an arm in the path `match` in `icons.rs`, on a 24 unit grid, stroked at the weight of its siblings. Shoot it at 100% and at scale 2 beside two existing icons.
+
+## Day Ones accounts
+
+One account for every app, served at `https://admin.warpzy.com/v1` (source in `D:\GitHub\admin`, `accounts.ts`).
+Using an app needs a signed-in, whitelisted account; the owner whitelists in the admin panel, and an account linked to a known SoundCloud member or filedump (Discord) user is whitelisted by itself.
+
+- One session per PC for all apps: `%APPDATA%\Day Ones\session`, sealed with DPAPI (entropy `Day Ones session`). Signing in once signs in every app. `account::load()` at start, `account::forget()` on sign out.
+- Two-factor is forced at sign-up (TOTP, QR or typed key) and asked at every sign-in. The gray note under the title is the owner's wording: `SECURITY_NOTE`. Do not change it.
+- An app shows `Gate` until it returns `GateAction::Open(session)`. The app forwards cursor, presses, keys and its caret blink (`gate.ui.caret_visible`), calls `poll()` when the wake callback fires and `tick()` for its next wake, and draws `gate.draw(frame, maximized)` over its own background.
+- `Prefill` carries what the app already knows (a SoundCloud or filedump sign-in): name, username and picture fill the form, and `link` sends the outside token once so the server can link and whitelist. The token goes only to the accounts service over HTTPS.
+- With a saved whitelisted session the app opens at once and checks `me` on a thread; a 401 `signed_out` forgets the session.
+- Errors from the server are UI fragments (`{error, code}`) and are shown as they come.
 
 ## The harness
 
