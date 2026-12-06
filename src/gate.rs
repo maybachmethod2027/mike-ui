@@ -332,12 +332,12 @@ impl Gate {
 
     fn save_codes(&mut self) {
         let account = self.session.as_ref().map(|session| session.account.clone()).unwrap_or_default();
-        let mut text = format!("Day Ones recovery codes for @{} ({})\r\nEach works once, in place of a code from the authenticator app.\r\n\r\n", account.username, account.email);
+        let mut text = format!("day ones recovery codes for @{} ({})\r\nEach works once, in place of a code from the authenticator app.\r\n\r\n", account.username, account.email);
         for code in &self.recovery {
             text.push_str(code);
             text.push_str("\r\n");
         }
-        let path = free_path(&downloads(), "Day Ones recovery codes");
+        let path = free_path(&downloads(), "day ones recovery codes");
         let done = std::fs::write(&path, text).is_ok();
         if done {
             reveal(&path);
@@ -670,7 +670,7 @@ impl Gate {
         let linked = self.prefill.as_ref().is_some_and(|prefill| prefill.link.is_some());
         match self.step {
             Step::SignIn => {
-                blocks.push(Block::Title("Day Ones"));
+                blocks.push(Block::Title("day ones"));
                 if linked {
                     blocks.push(Block::Linked);
                 }
