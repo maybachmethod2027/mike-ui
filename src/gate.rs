@@ -690,7 +690,7 @@ impl Gate {
         let card = Area::new(((window_w - width) / 2.0).round(), ((window_h - height) / 2.0).max(36.0 * s).round(), width, height);
         self.card = card;
         let radius = CARD_RADIUS * s;
-        self.ui.card(frame, card, radius, 1, GateControl::Card);
+        self.ui.card(frame, card, radius, 17, GateControl::Card);
 
         clip::push_clip(frame, card.x, card.y, card.w, card.h);
         let inner = Area::new(card.x + metrics.padding * s, card.y + metrics.padding * s, card.w - 2.0 * metrics.padding * s, 0.0);
@@ -704,7 +704,7 @@ impl Gate {
 
         let veil = 1.0 - self.appear.value();
         if veil > 0.0 {
-            canvas::fill_rounded_rect(frame, card.x + 1.0, card.y + 1.0, card.w - 2.0, card.h - 2.0, radius - 1.0, surface(1, veil));
+            canvas::fill_rounded_rect(frame, card.x + 1.0, card.y + 1.0, card.w - 2.0, card.h - 2.0, radius - 1.0, surface(17, veil));
         }
         if !cfg!(target_os = "macos") {
             self.ui.window_buttons(frame, maximized, GateControl::Minimize, GateControl::Maximize, GateControl::Close);
