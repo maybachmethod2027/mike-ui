@@ -26,6 +26,12 @@ mike_ui = { path = "mike-ui" }
 cargo run --example gallery
 ```
 
+`examples/day_ones.rs` is the Day Ones sign-in gate on its own: sign in, create account, forced two-factor, recovery codes and waiting for approval (`account` feature, on by default)
+
+```powershell
+cargo run --example day_ones
+```
+
 ## What is in it
 
 | Module | What it gives |

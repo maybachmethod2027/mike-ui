@@ -1,9 +1,13 @@
 #![allow(clippy::too_many_arguments)]
 
+#[cfg(feature = "account")]
+pub mod account;
 pub mod canvas;
 pub mod clip;
 pub mod clipboard;
 pub mod color;
+#[cfg(feature = "account")]
+pub mod gate;
 pub mod harness;
 pub mod icons;
 pub mod identity;
