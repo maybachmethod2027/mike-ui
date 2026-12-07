@@ -356,7 +356,14 @@ impl Gate {
                     self.error = "Email and password needed".to_string();
                     return None;
                 }
-                self.spawn(false, move |client| Answer::Challenged(client.sign_in(&email, &password)));
+                self.spawn(false, move |client| match client.sign_in(&email, &password) {
+                    Ok(account::SignedIn::Done(session)) => {
+                        account::save(&session);
+                        Answer::SignedIn(Ok(session))
+                    }
+                    Ok(account::SignedIn::Code(challenge)) => Answer::Challenged(Ok(challenge)),
+                    Err(fault) => Answer::Challenged(Err(fault)),
+                });
             }
             Step::Code | Step::TwoFactor => {
                 let code = self.text(GateField::Code);
@@ -423,9 +430,16 @@ impl Gate {
         match self.step {
             Step::SignIn => self.enter(Step::SignUp),
             Step::SignUp | Step::Code => self.enter(Step::SignIn),
+            // Skip: the account is made without an authenticator (one can be added on the account page).
             Step::TwoFactor => {
-                self.draft = None;
-                self.enter(Step::SignUp);
+                let draft = self.draft.as_ref().map(|draft| draft.draft.clone()).unwrap_or_default();
+                self.spawn(false, move |client| {
+                    let answer = client.skip(&draft);
+                    if let Ok((session, _)) = &answer {
+                        account::save(session);
+                    }
+                    Answer::Confirmed(answer)
+                });
             }
             Step::Recovery => {
                 clipboard::write(&self.recovery.join("\n"));
@@ -496,6 +510,10 @@ impl Gate {
             }
             Answer::Confirmed(Ok((session, recovery))) => {
                 self.session = Some(session);
+                // skipped: no authenticator, so no recovery codes to save
+                if recovery.is_empty() {
+                    return self.arrive();
+                }
                 self.recovery = recovery;
                 self.enter(Step::Recovery);
             }
@@ -684,7 +702,7 @@ impl Gate {
                 blocks.extend(fields(Step::SignUp).iter().map(|field| Block::Field(*field)));
                 blocks.extend([Block::Primary("Continue"), Block::Error, Block::Secondary("Sign in")]);
             }
-            Step::TwoFactor => blocks.extend([Block::Title("Two-factor"), Block::Note, Block::Qr, Block::Key, Block::Field(GateField::Code), Block::Primary("Confirm"), Block::Error, Block::Secondary("Back")]),
+            Step::TwoFactor => blocks.extend([Block::Title("Two-factor"), Block::Note, Block::Qr, Block::Key, Block::Field(GateField::Code), Block::Primary("Confirm"), Block::Error, Block::Secondary("Skip")]),
             Step::Code => blocks.extend([Block::Title("Two-factor"), Block::Field(GateField::Code), Block::Primary("Confirm"), Block::Error, Block::Secondary("Back")]),
             Step::Recovery => blocks.extend([
                 Block::Title("Recovery codes"),
