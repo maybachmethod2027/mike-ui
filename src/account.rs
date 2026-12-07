@@ -58,6 +58,13 @@ pub struct Session {
     pub account: Account,
 }
 
+/// What a password sign-in gives: a challenge for the authenticator code, or the session when
+/// the account has no authenticator.
+pub enum SignedIn {
+    Code(String),
+    Done(Session),
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Fault {
     SignedOut,
@@ -183,9 +190,21 @@ impl Client {
         Ok((Session { token: text_of(&answer, "token"), account: account_of(&answer)? }, recovery))
     }
 
-    pub fn sign_in(&self, email: &str, password: &str) -> Result<String, Fault> {
-        let answer = self.post("/v1/signin", None, json!({ "email": email, "password": password }))?;
-        Ok(text_of(&answer, "challenge"))
+    /// Makes the account without an authenticator: it then signs in with the password alone, and
+    /// can add one later on the account page. No recovery codes come back.
+    pub fn skip(&self, draft: &str) -> Result<(Session, Vec<String>), Fault> {
+        let answer = self.post("/v1/signup/confirm", None, json!({ "draft": draft, "skip": true, "device": device() }))?;
+        Ok((Session { token: text_of(&answer, "token"), account: account_of(&answer)? }, Vec::new()))
+    }
+
+    /// A challenge for the code, or, for an account without an authenticator, the session itself.
+    pub fn sign_in(&self, email: &str, password: &str) -> Result<SignedIn, Fault> {
+        let answer = self.post("/v1/signin", None, json!({ "email": email, "password": password, "device": device() }))?;
+        let challenge = text_of(&answer, "challenge");
+        if !challenge.is_empty() {
+            return Ok(SignedIn::Code(challenge));
+        }
+        Ok(SignedIn::Done(Session { token: text_of(&answer, "token"), account: account_of(&answer)? }))
     }
 
     pub fn sign_in_code(&self, challenge: &str, code: &str) -> Result<Session, Fault> {
