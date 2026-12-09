@@ -137,6 +137,7 @@ Two methods are required: `ui()` and `draw(frame)`. The rest have defaults.
 | `passive` | After a frame | True for controls that should not show the hand cursor (a veil, a card). |
 | `caption` | On a left press | True where a press drags the window. Default: nothing under the cursor and within `CAPTION_HEIGHT` of the top. |
 | `compose` | Every frame | Override to blend the frame over a moving background. Default copies it. |
+| `moving_background` | Before every wait | `Some(period)` while a background behind `compose` moves: the shell composes again every period from the last drawn frame, without drawing the interface. `None` when it holds still. |
 
 ## Traps
 
@@ -352,7 +353,8 @@ Give the app an event enum as `App::Event`. Keep the `EventLoopProxy` from the c
 
 ### A moving background
 
-Override `App::compose(frame, out)`: draw the background into `out`, then blend `frame` over it. The frame is premultiplied RGBA; `out` is `0x00RRGGBB`. Then `App::background()` returns `Color::TRANSPARENT`. Better SoundCloud's `backdrop.rs` is the model and is not in the kit yet.
+`backdrop::Backdrop` is Better SoundCloud's field (Gradient, Aurora, Silk, Mist, Tide, Rays, Bubbles, Daylight, Cover; no Nature, no music sync). Keep one in the app, `set_palette_now(Palette::new(..))` or `Palette::from_grid`, `set_theme(Theme { style, mode: scheme().mode, .. })`, and `set_moving(bool)` when it should move (it eases in and out over 1.5 s).
+`App::background()` returns `Color::TRANSPARENT`, `App::compose` calls `backdrop.compose(frame.data(), width, height, out)`, and `App::moving_background` returns `Some(33 ms)` while `backdrop.active()` (slower when the window is not focused). The shell then composes the field under the last frame without drawing the interface: 0.6 ms a frame at 1180x780, 1.4 ms at 1920x1080 (`cargo test --release --lib frame_cost -- --ignored --nocapture`). `backdrop.preview(style, w, h)` gives RGBA for a style picker. Panels over the field take a fill at 0.5 to 0.8 alpha. `color::set_glass(alpha)` (default 1.0) makes `Ui::card` and the Settings side panel see-through; a glass card first clears its shape with `canvas::clear_rounded_rect`, so the field shows through it and the page under it does not.
 
 ### A new icon
 
@@ -483,7 +485,7 @@ Every frame is drawn in software, so what is drawn every frame decides how the a
 Known gaps, in the order they pay off. Each is a task of its own; do not start one inside another task.
 
 1. **Apps onto the upper layer.** filedump first (its widgets are the closest to the kit's), then Better GitHub, then Better SoundCloud: replace each app's own buttons, switches, segmented controls, sliders, menus, toasts and Settings rows with the kit's, one widget family at a time, with before and after shots.
-2. **The moving background and themes.** Port Better SoundCloud's `backdrop.rs` (and filedump's themes) as a `backdrop` module behind `App::compose`.
+2. **Themes, and Better SoundCloud onto `backdrop`.** The field is in the kit (`backdrop.rs`, first used by mike-harness); Nature and music sync are still Better SoundCloud's own. Port filedump's themes.
 3. **One harness.** Move the apps from `BSC_*`, `FD_*` and `BGH_*` to `MIKE_*` and to `preview.ps1` here.
 4. **Updates.** `releases.rs` parses history and `settings.rs` draws the row; the update client itself (manifest fetch, download, swap of the running exe) is still per app.
 5. **Not Windows.** `platform.rs` has stubs and `identity.rs` falls back to XDG folders. `text.rs` has Mac font tables, run in Better SoundCloud and in gallery shots on an Intel Mac (macOS 15); the shell there still draws Windows' window buttons at the top right.

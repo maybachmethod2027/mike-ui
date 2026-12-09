@@ -2,6 +2,7 @@
 
 #[cfg(feature = "account")]
 pub mod account;
+pub mod backdrop;
 pub mod canvas;
 pub mod clip;
 pub mod clipboard;

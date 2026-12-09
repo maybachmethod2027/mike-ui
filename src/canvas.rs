@@ -81,6 +81,13 @@ pub fn fill_rounded_rect(pixmap: &mut Pixmap, x: f32, y: f32, w: f32, h: f32, ra
     }
 }
 
+pub fn clear_rounded_rect(pixmap: &mut Pixmap, x: f32, y: f32, w: f32, h: f32, radius: f32) {
+    if let Some(path) = rounded_rect_path(x, y, w, h, radius) {
+        let paint = Paint { blend_mode: tiny_skia::BlendMode::Clear, anti_alias: true, ..Paint::default() };
+        pixmap.fill_path(&path, &paint, FillRule::Winding, Transform::identity(), clip_mask(pixmap));
+    }
+}
+
 pub fn stroke_rounded_rect(pixmap: &mut Pixmap, x: f32, y: f32, w: f32, h: f32, radius: f32, width: f32, color: Color) {
     let inset = width / 2.0;
     if let Some(path) = rounded_rect_path(x + inset, y + inset, w - width, h - width, radius) {

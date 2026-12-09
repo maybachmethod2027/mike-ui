@@ -23,7 +23,7 @@ pub const SETTINGS_HEADER: f32 = 76.0;
 pub const SETTINGS_CONTENT: f32 = 720.0;
 pub const RELEASES_OPEN: usize = 3;
 pub const MODES: [&str; 3] = ["Dark", "Light", "Black"];
-pub const TINTS: [&str; 6] = ["Neutral", "Blue", "Purple", "Rose", "Green", "Amber"];
+pub const TINTS: [&str; crate::color::TINT_COUNT] = ["Neutral", "Blue", "Purple", "Rose", "Green", "Amber", "Red", "Teal", "Pink", "Slate"];
 pub const ZOOM_MIN: u32 = 60;
 pub const ZOOM_MAX: u32 = 200;
 pub const ZOOM_STEP: u32 = 20;
@@ -75,7 +75,7 @@ pub enum AppearanceChoice {
 
 impl Appearance {
     pub fn apply(&self) {
-        set_scheme(Scheme { mode: self.color_mode.min(2), tint: self.color_tint.min(5) });
+        set_scheme(Scheme { mode: self.color_mode.min(2), tint: self.color_tint.min(TINTS.len() as u8 - 1) });
         motion::set_motion(self.motion_speed, self.motion_curve);
     }
 
@@ -86,7 +86,7 @@ impl Appearance {
     pub fn choose(&mut self, choice: AppearanceChoice) {
         match choice {
             AppearanceChoice::Mode(index) => self.color_mode = index.min(2) as u8,
-            AppearanceChoice::Tint(index) => self.color_tint = index.min(5) as u8,
+            AppearanceChoice::Tint(index) => self.color_tint = index.min(TINTS.len() - 1) as u8,
             AppearanceChoice::Speed(index) => self.motion_speed = index.min(2) as u8,
             AppearanceChoice::Curve(index) => self.motion_curve = index.min(3) as u8,
             AppearanceChoice::Zoom(index) => self.zoom_percent = (ZOOM_MIN + index as u32 * ZOOM_STEP).min(ZOOM_MAX),
@@ -166,8 +166,9 @@ impl<C: Copy + PartialEq> Ui<C> {
         let rail = card.w < SETTINGS_RAIL_BELOW * s;
         let side_w = if rail { (SETTINGS_RAIL * s).round() } else { (card.w * 0.24).clamp(SETTINGS_SIDEBAR_LEAST * s, SETTINGS_SIDEBAR * s).round() };
         let panel = Area::new(card.x + hair, card.y + hair, side_w - hair, card.h - 2.0 * hair);
-        canvas::fill_rounded_rect(target, panel.x, panel.y, panel.w, panel.h, radius - hair, surface(9, 1.0));
-        canvas::fill_rect(target, panel.right() - radius, panel.y, radius, panel.h, surface(9, 1.0));
+        crate::clip::push_clip(target, panel.x, panel.y, panel.w, panel.h);
+        canvas::fill_rounded_rect(target, panel.x, panel.y, panel.w + radius, panel.h, radius - hair, surface(9, crate::color::glass()));
+        crate::clip::pop_clip();
         canvas::fill_rect(target, (card.x + side_w).round(), card.y + hair, hair, card.h - 2.0 * hair, ink(0.08));
         let header = (SETTINGS_HEADER * s).round();
         let heading = card.y + (header / 2.0).round();
@@ -332,7 +333,7 @@ impl<C: Copy + PartialEq> Ui<C> {
         y += self.settings_group(target, y, "COLOURS");
         let mode = Some((appearance.color_mode as usize).min(2));
         y += self.settings_choice(target, y, width, "Mode", None, 92.0, &MODES, mode, move |index| control(AppearanceChoice::Mode(index)));
-        let tint = Some((appearance.color_tint as usize).min(5));
+        let tint = Some((appearance.color_tint as usize).min(TINTS.len() - 1));
         y += self.settings_choice(target, y, width, "Tint", None, 80.0, &TINTS, tint, move |index| control(AppearanceChoice::Tint(index)));
         y += self.settings_group(target, y, "MOTION");
         let speed = Some((appearance.motion_speed as usize).min(2));

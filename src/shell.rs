@@ -225,6 +225,9 @@ pub trait App: Sized + 'static {
     fn compose(&mut self, frame: &Pixmap, out: &mut [u32]) {
         present::copy_opaque(frame.data(), out);
     }
+    fn moving_background(&self) -> Option<Duration> {
+        None
+    }
 }
 
 struct Graphics {
@@ -250,6 +253,7 @@ struct Runner<A: App> {
     zoom_wheel: f32,
     was_animating: bool,
     frames: u32,
+    background_cost: f32,
 }
 
 pub fn run<A: App>(identity: Identity, options: WindowOptions, build: impl FnOnce(EventLoopProxy<A::Event>) -> A) {
@@ -274,6 +278,7 @@ pub fn run<A: App>(identity: Identity, options: WindowOptions, build: impl FnOnc
         zoom_wheel: 0.0,
         was_animating: false,
         frames: 0,
+        background_cost: 0.0,
     };
     let _ = event_loop.run_app(&mut runner);
     crate::storage::flush();
@@ -350,6 +355,22 @@ impl<A: App> Runner<A> {
         self.app.compose(&graphics.frame, &mut buffer);
         let _ = buffer.present();
         self.last_present = Instant::now();
+    }
+
+    fn background_due(&mut self) -> Option<Instant> {
+        if self.still() {
+            return None;
+        }
+        let period = self.app.moving_background()?;
+        let period = period.max(Duration::from_secs_f32(self.background_cost * 4.0 / 1000.0)).min(MAX_ADAPTIVE_FRAME * 2);
+        let stale = self.shell.as_ref().is_none_or(|shell| shell.stale);
+        if !stale && Instant::now() >= self.last_present + period {
+            let started = Instant::now();
+            self.present();
+            let cost = started.elapsed().as_secs_f32() * 1000.0;
+            self.background_cost = if self.background_cost == 0.0 { cost } else { self.background_cost * 0.8 + cost * 0.2 };
+        }
+        Some((self.last_present + period).max(Instant::now() + Duration::from_millis(1)))
     }
 
     fn redraw(&mut self) {
@@ -693,8 +714,9 @@ impl<A: App> ApplicationHandler<A::Event> for Runner<A> {
             self.was_animating = animating;
             return event_loop.set_control_flow(ControlFlow::WaitUntil(due.max(Instant::now() + Duration::from_millis(1))));
         }
+        let background = self.background_due();
         let blink = self.app.editing().then(|| self.caret_at + CARET_BLINK);
-        match [wake, blink].into_iter().flatten().min() {
+        match [wake, blink, background].into_iter().flatten().min() {
             Some(at) => event_loop.set_control_flow(ControlFlow::WaitUntil(at)),
             None => event_loop.set_control_flow(ControlFlow::Wait),
         }

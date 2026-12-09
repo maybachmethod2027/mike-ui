@@ -56,7 +56,7 @@ pub fn enable() -> &'static Harness {
         crate::storage::seal();
         crate::motion::set_still(harness.still);
         if let Some((mode, tint)) = harness.colors {
-            set_scheme(Scheme { mode: mode.min(2), tint: tint.min(5) });
+            set_scheme(Scheme { mode: mode.min(2), tint: tint.min(crate::color::TINT_COUNT as u8 - 1) });
         }
         harness
     })

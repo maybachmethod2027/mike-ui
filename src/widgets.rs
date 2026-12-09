@@ -315,7 +315,11 @@ impl<C: Copy + PartialEq> Ui<C> {
     pub fn card(&mut self, target: &mut Pixmap, area: Area, radius: f32, level: u8, control: C) {
         let s = self.scale;
         canvas::draw_soft_shadow(target, area.x, area.y + 14.0 * s, area.w, area.h, radius, 48.0 * s, 0.5);
-        canvas::fill_rounded_rect(target, area.x, area.y, area.w, area.h, radius, surface(level, 1.0));
+        let glass = crate::color::glass();
+        if glass < 1.0 {
+            canvas::clear_rounded_rect(target, area.x, area.y, area.w, area.h, radius);
+        }
+        canvas::fill_rounded_rect(target, area.x, area.y, area.w, area.h, radius, surface(level, glass));
         canvas::stroke_rounded_rect(target, area.x, area.y, area.w, area.h, radius, 1.0, ink(0.10));
         self.push(area, control);
     }

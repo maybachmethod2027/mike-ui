@@ -10,11 +10,25 @@ pub struct Scheme {
     pub tint: u8,
 }
 
-const TINTS: [[f32; 3]; 6] = [[0.0, 0.0, 0.0], [-0.35, -0.05, 0.6], [0.2, -0.35, 0.6], [0.55, -0.25, 0.05], [-0.3, 0.35, -0.05], [0.5, 0.15, -0.45]];
+pub const TINT_COUNT: usize = 10;
+
+const TINTS: [[f32; 3]; TINT_COUNT] = [
+    [0.0, 0.0, 0.0],
+    [-0.35, -0.05, 0.6],
+    [0.2, -0.35, 0.6],
+    [0.55, -0.25, 0.05],
+    [-0.3, 0.35, -0.05],
+    [0.5, 0.15, -0.45],
+    [0.6, -0.3, -0.3],
+    [-0.4, 0.3, 0.25],
+    [0.5, -0.25, 0.35],
+    [-0.15, -0.03, 0.2],
+];
 
 thread_local! {
     static ACCENT: std::cell::Cell<[u8; 3]> = const { std::cell::Cell::new([88, 101, 242]) };
     static DARK_LIFT: std::cell::Cell<f32> = const { std::cell::Cell::new(0.0) };
+    static GLASS: std::cell::Cell<f32> = const { std::cell::Cell::new(1.0) };
     static SCHEME: std::cell::Cell<Scheme> = const { std::cell::Cell::new(Scheme { mode: 0, tint: 0 }) };
 }
 
@@ -115,6 +129,14 @@ pub fn on_accent(alpha: f32) -> Color {
     } else {
         rgba(255, 255, 255, alpha)
     }
+}
+
+pub fn set_glass(alpha: f32) {
+    GLASS.with(|g| g.set(alpha.clamp(0.0, 1.0)));
+}
+
+pub fn glass() -> f32 {
+    GLASS.with(|g| g.get())
 }
 
 pub fn set_dark_lift(levels: f32) {
